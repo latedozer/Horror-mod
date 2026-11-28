@@ -195,13 +195,22 @@ for the game where it calls into it (config file, level table, sound mixer, the 
 fields and sounds, bolts and meteors on the server side, the hold on the time of day); it is built
 with mingw-w64 and run under Wine. `tests/mod.test.js` runs the D2RMM mod's script with Node against game data you extracted
 yourself (the `data` folder with `global/excel` and `hd/env/vis`) and checks what it would install.
+`tests/game_code_test.cpp` checks that every game code pattern is found in memory dumps of the game
+(`plugin/tools/make_patterns.py` explains the dumps): at its known place, and by searching when all
+the code is moved; `make_patterns.py` itself checks every pattern against each dump it is given.
 
 ## Compatibility
 
-- The plugin calls and hooks D2R engine code at fixed addresses for the game image with PE timestamp
-  `0x6AB3782C` (D2R 3.3 build 93847; 3.4.95041 ships the same image). It checks the timestamp and the
-  bytes at every address before use, and switches the affected feature off with a log line on any
-  mismatch. A future game patch will most likely switch features off until the addresses are updated.
+- The plugin finds the D2R engine code it calls and hooks by its bytes, not by the game build: each of
+  its 37 functions, code sites and globals has a pattern (`plugin/game_patterns.h`, made by
+  `plugin/tools/make_patterns.py` from a dump of the game). At load each pattern is checked at its
+  known place and, if the code moved, searched for in the game's code (well under a second). Call
+  distances and data references are left out of the compare, so it survives D2RLoader moving its
+  stub table and a game patch moving functions; everything else, struct offsets included, must be
+  equal. A pattern found nowhere or in more than one place switches the features that need it off,
+  with a log line naming it. Written against D2R 3.4.95041 (image `0x6AB3782C`, D2RLoader 1.3.1);
+  checked against D2RLoader 1.4.0 preview.9. A game patch that changes the hooked code itself still
+  needs the patterns updated.
 - Single player is what it was built and tested for. The plugin is marked as shared, so both TCP/IP
   players need the same version.
 - Other plugins that hook the same functions (the game frame, monster target search, the lighting

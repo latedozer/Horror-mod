@@ -4,6 +4,31 @@
 // Built for Windows like the plugin and run under Wine by tests/run.sh.
 #include "../plugin/horror_night.cpp"
 
+namespace {
+// The stand-in game images put things at the reference image's addresses (image 6ab3782c): these
+// are them, and KnownPlaces() tells the plugin's game code table that everything is there.
+constexpr uint32_t kRendererPointer = gp::kPatterns[gp::RendererPointer].target;
+constexpr uint32_t kWeatherHub      = gp::kPatterns[gp::WeatherHub].target;
+constexpr uint32_t kWeatherStart    = gp::kPatterns[gp::WeatherStart].target;
+constexpr uint32_t kWeatherUpdate   = gp::kPatterns[gp::WeatherUpdate].target;
+constexpr uint32_t kWeatherStop     = gp::kPatterns[gp::WeatherStop].target;
+constexpr uint32_t kEntityWorld     = gp::kPatterns[gp::EntityWorld].target;
+constexpr uint32_t kTransformType   = gp::kPatterns[gp::TransformType].target;
+constexpr uint32_t kSpawnEffect     = gp::kPatterns[gp::SpawnEffect].target;
+constexpr uint32_t kQueueJob        = gp::kPatterns[gp::QueueJob].target;
+constexpr uint32_t kRenderer        = gp::kPatterns[gp::Renderer].target;
+static_assert(kRendererPointer == 0x34f6480 && kWeatherHub == 0x2a9aef0 && kEntityWorld == 0x2677170 && kRenderer == 0xe21140);
+
+void KnownPlaces(uintptr_t base) {
+	for (int id = 0; id < gp::Count; ++id) {
+		g_code.item[id] = { base + gp::kPatterns[id].target, game_code::How::Known, false };
+		if (id < kFunctionCount && kFunctions[id].rva != gp::kPatterns[id].target) {
+			printf("FAIL: %s: kFunctions says 0x%x, the pattern 0x%x\n", kFunctions[id].name, kFunctions[id].rva, gp::kPatterns[id].target);
+		}
+	}
+}
+}
+
 #include <cstdio>
 #include <vector>
 
@@ -497,6 +522,7 @@ void TestSky() {
 	};
 	const uintptr_t savedBase = g_base;
 	g_base                    = reinterpret_cast<uintptr_t>(image);
+	KnownPlaces(g_base);
 	g_skyReady                = true;
 	g_config                  = Config {};
 	const uint64_t now        = GetTickCount64();
@@ -1135,6 +1161,7 @@ void TestWeather() {
 
 	const uintptr_t savedBase = g_base;
 	g_base                    = reinterpret_cast<uintptr_t>(image);
+	KnownPlaces(g_base);
 	g_weatherReady            = true;
 	g_fieldReady              = true;
 	g_weatherNext             = 0;
@@ -1903,6 +1930,7 @@ void TestServerBolts() {
 	}
 	const uintptr_t savedBase = g_base;
 	g_base                    = reinterpret_cast<uintptr_t>(image);
+	KnownPlaces(g_base);
 	g_server                  = ServerFakes {};
 	g_config                  = Config {};
 	g_config.directHits       = 0;
@@ -2117,6 +2145,7 @@ void TestServerMeteors() {
 	}
 	const uintptr_t savedBase = g_base;
 	g_base                    = reinterpret_cast<uintptr_t>(image);
+	KnownPlaces(g_base);
 	g_server                  = ServerFakes {};
 	g_config                  = Config {};
 	g_config.meteor.countMin = g_config.meteor.countMax = 3;
@@ -2293,6 +2322,7 @@ void TestServerDevils() {
 	}
 	const uintptr_t savedBase = g_base;
 	g_base                    = reinterpret_cast<uintptr_t>(image);
+	KnownPlaces(g_base);
 	g_server                  = ServerFakes {};
 	g_config                  = Config {};
 	char table[] = "#mod\talwaysNight=1\tskyFlash=1\tsandstorm=1\r\n2\t\t\t1\t0\t0\r\n40\t\t\t0\t1\t3\r\n41\t\t\t3\t0\t0\r\n";
@@ -2538,6 +2568,7 @@ void TestServerIce() {
 	}
 	const uintptr_t savedBase = g_base;
 	g_base                    = reinterpret_cast<uintptr_t>(image);
+	KnownPlaces(g_base);
 	g_server                  = ServerFakes {};
 	g_config                  = Config {};
 	g_config.ice.countMin = g_config.ice.countMax = 4;

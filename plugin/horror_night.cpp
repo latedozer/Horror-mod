@@ -12,6 +12,7 @@
 #include <D2RLPlugin/lifecycle_events.h>
 #include <D2RLPlugin/overlay.h>
 #include <D2RLPlugin/threads.h>
+#include "game_code.h"
 #include "game_sounds.h"
 
 #include <windows.h>
@@ -29,7 +30,6 @@ namespace {
 
 // ---------------------------------------------------------------- basics
 
-constexpr uint32_t kImageStamp   = 0x6AB3782C;
 constexpr int16_t  kPhantomMark  = 7777; // monstats aip8 on every difficulty marks a phantom row
 constexpr uint32_t kMonstatsSize = 0x1FC;
 constexpr uint32_t kAip8Offset   = 0x90 + 6 * 7;
@@ -39,6 +39,13 @@ const D2RL::OverlayService*   g_overlay = nullptr;
 const D2RL::DataTableService* g_tables  = nullptr;
 HMODULE                       g_module  = nullptr;
 uintptr_t                     g_base    = 0;
+
+// Where the game code, sites and globals the plugin uses are in this game: found by their bytes at
+// load (game_code.h), so other game and D2RLoader builds work wherever that code is unchanged.
+namespace gp = game_patterns;
+game_code::Results g_code;
+uintptr_t          G(int id) { return g_code.at(id); }
+bool               Found(int id) { return g_code.ok(id); }
 
 // D2RLoader stores every log line on the disk before its log call returns (on a slow drive that
 // took a quarter of a second or more), and much of this plugin runs on the game's own threads.
@@ -1294,11 +1301,10 @@ const EngineFunction kFunctions[kFunctionCount] = {
 };
 
 const uint8_t kFrameEntry[16] = { 0x48, 0x89, 0x74, 0x24, 0x20, 0x55, 0x57, 0x41, 0x57, 0x48, 0x8d, 0x6c, 0x24, 0xb9, 0x48, 0x81 };
-constexpr uint32_t kFrameRva = 0x406550;
 
 template <typename Fn>
 Fn Engine(int index) {
-	return reinterpret_cast<Fn>(g_base + kFunctions[index].rva);
+	return reinterpret_cast<Fn>(G(index)); // the first kFunctionCount patterns are kFunctions, in order
 }
 
 // unit header: +0x00 type, +0x04 class, +0x08 id, +0x0c mode
@@ -2703,22 +2709,41 @@ void __cdecl OnTablesLoaded(const D2RL::PluginContext* context, const D2RL::Life
 	}
 }
 
-bool SetUpServer() {
-	const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(g_base);
-	const auto* nt  = reinterpret_cast<const IMAGE_NT_HEADERS64*>(g_base + dos->e_lfanew);
-	if (nt->FileHeader.TimeDateStamp != kImageStamp) {
-		Log("phantoms: off - game image 0x%08lx is not the supported 0x%08x", static_cast<unsigned long>(nt->FileHeader.TimeDateStamp), kImageStamp);
-		return false;
+// Finds every game function, code site and global the plugin uses (game_code.h). Each feature
+// then checks the ones it needs and stays off, naming them, when one is missing.
+void FindGameCode() {
+	g_code = game_code::Resolve(g_base);
+	Log("game code: image %08x - %d of %d found at their known places, %d by searching the game's code%s, %d missing", g_code.imageStamp, g_code.known, gp::Count,
+		g_code.searched, g_code.searched > 0 ? " (moved)" : "", g_code.missing);
+	if (g_code.searched > 0) {
+		Log("game code: search took %.0f ms", g_code.searchMs);
 	}
-	for (const EngineFunction& function : kFunctions) {
-		uint32_t size = function.entry[0] == 0xff ? 2 : static_cast<uint32_t>(sizeof(function.entry));
-		while (size > 2 && function.entry[size - 1] == 0) {
-			--size; // shorter entries are zero padded
+	for (int id = 0; id < gp::Count; ++id) {
+		const game_code::Result& it = g_code.item[id];
+		if (it.how == game_code::How::Searched) {
+			Log("game code: %s moved: now at +0x%llx", gp::kPatterns[id].name, static_cast<unsigned long long>(it.address - g_base));
+		} else if (it.how == game_code::How::Missing) {
+			Log("game code: %s not found - what needs it stays off", gp::kPatterns[id].name);
+		} else if (it.how == game_code::How::Ambiguous) {
+			Log("game code: %s found in more than one place - what needs it stays off", gp::kPatterns[id].name);
 		}
-		if (!g_ctx->CheckExpectedBytes(function.rva, function.entry, size)) {
-			Log("phantoms: off - %s at 0x%x does not look as expected", function.name, function.rva);
+	}
+}
+
+bool SetUpServer() {
+	for (int i = 0; i < kFunctionCount; ++i) {
+		if (strcmp(kFunctions[i].name, gp::kPatterns[i].name) != 0) {
+			Log("phantoms: off - internal: function %d is %s, pattern %s", i, kFunctions[i].name, gp::kPatterns[i].name);
 			return false;
 		}
+		if (!Found(i)) {
+			Log("phantoms: off - %s was not found in the game's code", kFunctions[i].name);
+			return false;
+		}
+	}
+	if (!Found(gp::Frame)) {
+		Log("phantoms: off - the game frame function was not found in the game's code");
+		return false;
 	}
 
 	const D2RL::LifecycleService* lifecycle = nullptr;
@@ -2755,7 +2780,7 @@ bool SetUpServer() {
 	}
 
 	const D2RL::PluginApi* api = g_ctx->GetApi();
-	D2RL::InlineHookRegistration hook = D2RL::MakeInlineHook(kFrameRva, kFrameEntry, sizeof(kFrameEntry), reinterpret_cast<void*>(&FrameHook),
+	D2RL::InlineHookRegistration hook = D2RL::MakeInlineHook(static_cast<uint32_t>(G(gp::Frame) - g_base), kFrameEntry, sizeof(kFrameEntry), reinterpret_cast<void*>(&FrameHook),
 		reinterpret_cast<void**>(&g_originalFrame));
 	if (api == nullptr || D2RL::ApiInstallInlineHook(api) == nullptr || !D2RL::ApiInstallInlineHook(api)(g_ctx, &hook) || g_originalFrame == nullptr) {
 		Log("phantoms: off - could not hook the game frame (another plugin may already hook it)");
@@ -2763,12 +2788,12 @@ bool SetUpServer() {
 	}
 	const uint8_t kNearestEntry[16] = { 0x4c, 0x8b, 0xdc, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xec, 0x50 };
 	const uint8_t kMonsterEntry[16] = { 0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x57, 0x48, 0x8d, 0xac, 0x24, 0x40, 0xff, 0xff, 0xff, 0x48 };
-	D2RL::InlineHookRegistration nearest = D2RL::MakeInlineHook(0x595f80, kNearestEntry, sizeof(kNearestEntry), reinterpret_cast<void*>(&NearestTargetHook),
+	D2RL::InlineHookRegistration nearest = D2RL::MakeInlineHook(static_cast<uint32_t>(G(gp::NearestTarget) - g_base), kNearestEntry, sizeof(kNearestEntry), reinterpret_cast<void*>(&NearestTargetHook),
 		reinterpret_cast<void**>(&g_originalNearest));
-	D2RL::InlineHookRegistration monster = D2RL::MakeInlineHook(0x595750, kMonsterEntry, sizeof(kMonsterEntry), reinterpret_cast<void*>(&MonsterTargetHook),
+	D2RL::InlineHookRegistration monster = D2RL::MakeInlineHook(static_cast<uint32_t>(G(gp::MonsterTarget) - g_base), kMonsterEntry, sizeof(kMonsterEntry), reinterpret_cast<void*>(&MonsterTargetHook),
 		reinterpret_cast<void**>(&g_originalMonster));
-	const bool nearestOk = D2RL::ApiInstallInlineHook(api)(g_ctx, &nearest) && g_originalNearest != nullptr;
-	const bool monsterOk = D2RL::ApiInstallInlineHook(api)(g_ctx, &monster) && g_originalMonster != nullptr;
+	const bool nearestOk = Found(gp::NearestTarget) && D2RL::ApiInstallInlineHook(api)(g_ctx, &nearest) && g_originalNearest != nullptr;
+	const bool monsterOk = Found(gp::MonsterTarget) && D2RL::ApiInstallInlineHook(api)(g_ctx, &monster) && g_originalMonster != nullptr;
 	Log("phantoms: mercenary target hook %s, phantom target hook %s", nearestOk ? "on" : "FAILED", monsterOk ? "on" : "FAILED");
 
 	g_serverReady = true;
@@ -3407,7 +3432,6 @@ float FlashAlpha(uint64_t elapsed) {
 // night except "day" in stormy areas, which is the lit-by-lightning look. So:
 //   idle  = stage 5 (night), blend 0
 //   flash = stage 1 (dawn 2 = night) blended by the flash intensity toward stage 2 (day)
-constexpr uint32_t kRendererPointer = 0x34f6480;
 constexpr uint32_t kStageOffset     = 0x118f0;
 constexpr uint32_t kBlendOffset     = 0x118f4;
 constexpr uint32_t kOverrideOffset  = 0x11909;
@@ -3440,7 +3464,7 @@ void SkyWrite(int32_t stage, float blend, uint8_t overrideOn) {
 		uintptr_t renderer = 0;
 		int32_t   current  = 0;
 		g_skyChecked       = now;
-		if (!SafeRead(g_base + kRendererPointer, &renderer) || renderer == 0 || !SafeRead(renderer + kStageOffset, &current) || current < 0 || current > 5) {
+		if (!SafeRead(G(gp::RendererPointer), &renderer) || renderer == 0 || !SafeRead(renderer + kStageOffset, &current) || current < 0 || current > 5) {
 			g_skyRenderer = 0; // not there, or not the layout this was written for
 			return;
 		}
@@ -3510,7 +3534,6 @@ float SkyIntensity(uint64_t now) {
 // storm shows, events go in with their weight lowered by as much: the storm shows through a
 // terror zone the way it does outside one, and the zone's look comes back as it passes.
 using BlendFn = void (*)(void* scene, void* profile, float weight, uint8_t isEvent);
-constexpr uint32_t kBlendRva          = 0xf58c40;
 const uint8_t      kBlendEntry[16]    = { 0xf3, 0x0f, 0x11, 0x54, 0x24, 0x18, 0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x57 };
 BlendFn            g_originalBlend    = nullptr;
 std::atomic<float> g_eventYield { 0.0f }; // 0-1: how much of an event's weight gives way to the storm now
@@ -3895,10 +3918,6 @@ void UpdateDevils(uint64_t now, int level) {
 // stores its entity handle at +0x64 (0xfffff = none); stop destroys the entity whose handle is
 // at +0x64. The game keeps that entity on the player.
 using WeatherFn = void (*)(void* self, void* params, uint8_t fromDebug);
-constexpr uint32_t kWeatherHub    = 0x2a9aef0;
-constexpr uint32_t kWeatherStart  = 0x7cb830;
-constexpr uint32_t kWeatherUpdate = 0x7cb6b0;
-constexpr uint32_t kWeatherStop   = 0x7cba70;
 constexpr uint32_t kSnowString    = 0x70 + 0xb8;
 constexpr uint32_t kNoHandle      = 0xfffff;
 
@@ -3909,8 +3928,6 @@ constexpr uint32_t kNoHandle      = 0xfffff;
 //            +0x38  its components
 // Transform components (store number at kTransformType, 0xd0 bytes) hold three 4x4 matrices;
 // the translation of the world one is at +0x70.
-constexpr uint32_t kEntityWorld   = 0x2677170;
-constexpr uint32_t kTransformType = 0x2a978dc;
 // spawn(renderer, path, matrix, parent entity, name, once) -> entity handle: a particle effect
 // at a place in the world. The game uses it for rain splashes. once = 0 keeps it until stopped.
 // queue(entity world, entity, job, 1): runs a job where the game itself creates entities.
@@ -3918,9 +3935,6 @@ constexpr uint32_t kTransformType = 0x2a978dc;
 using SpawnEffectFn   = uint32_t (*)(void* renderer, const char* path, const float* matrix, uint32_t parent, const char* name, uint8_t once);
 using QueueJobFn      = void (*)(void* world, uint32_t entity, void* job, uint32_t flag);
 using RendererFn      = void* (*)();
-constexpr uint32_t kSpawnEffect = 0xe37040;
-constexpr uint32_t kQueueJob    = 0x912ae0;
-constexpr uint32_t kRenderer    = 0xe21140;
 
 bool      g_weatherReady = false;
 bool      g_fieldReady   = false; // the entity world code looks as expected too: sand can be laid out
@@ -3931,7 +3945,7 @@ int       g_weatherLogs  = 0;
 
 uintptr_t FindWeather() {
 	uint64_t list[2] = {}; // {begin, count}
-	if (!SafeRead(g_base + kWeatherHub + 0x388, &list) || list[0] == 0 || list[1] == 0 || list[1] > 64) {
+	if (!SafeRead(G(gp::WeatherHub) + 0x388, &list) || list[0] == 0 || list[1] == 0 || list[1] > 64) {
 		return 0;
 	}
 	static uint8_t entries[64 * 0x30]; // {vtable, function, flag, object, ...} each, seen in live memory
@@ -3943,7 +3957,7 @@ uintptr_t FindWeather() {
 		uintptr_t object   = 0;
 		memcpy(&function, entries + i * 0x30 + 8, 8);
 		memcpy(&object, entries + i * 0x30 + 0x18, 8);
-		if (function == g_base + kWeatherStart && object != 0) {
+		if (function == G(gp::WeatherStart) && object != 0) {
 			uint8_t flags[2] = { 2, 2 };
 			if (SafeRead(object + 0x7a0, &flags) && flags[0] <= 1 && flags[1] <= 1) {
 				return object;
@@ -3980,7 +3994,7 @@ WorldView ReadWorld() {
 	WorldView view;
 	uintptr_t registry   = 0;
 	uintptr_t head[8]    = {}; // +0x00 stores, +0x30 / +0x38 handle table
-	if (SafeRead(g_base + kEntityWorld + 0x68, &registry) && registry != 0 && SafeRead(registry, &head) && head[0] != 0 && head[6] != 0 && head[7] > head[6]) {
+	if (SafeRead(G(gp::EntityWorld) + 0x68, &registry) && registry != 0 && SafeRead(registry, &head) && head[0] != 0 && head[6] != 0 && head[7] > head[6]) {
 		view.stores     = head[0];
 		view.tableBegin = head[6];
 		view.tableEnd   = head[7];
@@ -4029,7 +4043,7 @@ uintptr_t TransformAddress(const WorldView& world, uint32_t handle) {
 	static uint32_t type = ~0u; // the store number of transform components never changes once the game has set it
 	if (type == ~0u) {
 		uint32_t read = 0;
-		if (!SafeRead(g_base + kTransformType, &read) || read > 4096) {
+		if (!SafeRead(G(gp::TransformType), &read) || read > 4096) {
 			return 0;
 		}
 		type = read;
@@ -4236,7 +4250,7 @@ void __cdecl JobInvoke(void* self, void*, void*) {
 				if (!g_impactCancel.load()) {
 					const float       k          = impact.scale;
 					alignas(16) float matrix[16] = { k, 0, 0, 0, 0, k, 0, 0, 0, 0, k, 0, impact.position[0], impact.position[1], impact.position[2], 1 };
-					void*             renderer   = reinterpret_cast<RendererFn>(g_base + kRenderer)();
+					void*             renderer   = reinterpret_cast<RendererFn>(G(gp::Renderer))();
 					if (renderer != nullptr) {
 						// a marker is kept up and removed by the plugin, which takes the weather object (see StopPatch)
 						const bool held = impact.holdMs != 0 && g_weatherObject != 0;
@@ -4246,7 +4260,7 @@ void __cdecl JobInvoke(void* self, void*, void*) {
 							--g_impactsBusy;
 							return;
 						}
-						handle = reinterpret_cast<SpawnEffectFn>(g_base + kSpawnEffect)(renderer, impact.list[impact.effect].path, matrix, kNoHandle, nullptr, held ? 0 : 1);
+						handle = reinterpret_cast<SpawnEffectFn>(G(gp::SpawnEffect))(renderer, impact.list[impact.effect].path, matrix, kNoHandle, nullptr, held ? 0 : 1);
 						++g_impactsPlayed;
 						if (held && handle != kNoHandle) {
 							impact.handle  = handle;
@@ -4277,9 +4291,9 @@ void __cdecl JobInvoke(void* self, void*, void*) {
 		return;
 	}
 	alignas(16) float matrix[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, patch.position[0], patch.position[1], patch.position[2], 1 };
-	void*          renderer      = reinterpret_cast<RendererFn>(g_base + kRenderer)();
+	void*          renderer      = reinterpret_cast<RendererFn>(G(gp::Renderer))();
 	const uint32_t handle        = renderer != nullptr
-		? reinterpret_cast<SpawnEffectFn>(g_base + kSpawnEffect)(renderer, patch.kind->effects[patch.effect].path, matrix, kNoHandle, nullptr, 0)
+		? reinterpret_cast<SpawnEffectFn>(G(gp::SpawnEffect))(renderer, patch.kind->effects[patch.effect].path, matrix, kNoHandle, nullptr, 0)
 		: kNoHandle;
 	patch.handle = handle;
 	patch.state  = handle != kNoHandle ? kPatchUp : kPatchFailed;
@@ -4292,7 +4306,7 @@ void QueuePatch(int slot) {
 	job.vtable = kJobVtable;
 	job.own[0] = static_cast<uint64_t>(slot);
 	job.inUse  = 1;
-	reinterpret_cast<QueueJobFn>(g_base + kQueueJob)(reinterpret_cast<void*>(g_base + kEntityWorld), kNoHandle, &job, 1);
+	reinterpret_cast<QueueJobFn>(G(gp::QueueJob))(reinterpret_cast<void*>(G(gp::EntityWorld)), kNoHandle, &job, 1);
 }
 
 // Removes a patch: the game's own stop destroys the entity whose handle the weather object
@@ -4303,7 +4317,7 @@ void StopPatch(uint32_t handle) {
 	const int32_t  ownType   = WeatherField<int32_t>(0x68);
 	WeatherField<uint32_t>(0x64) = handle;
 	uint8_t flag                 = 1;
-	reinterpret_cast<WeatherFn>(g_base + kWeatherStop)(reinterpret_cast<void*>(g_weatherObject), &flag, 1);
+	reinterpret_cast<WeatherFn>(G(gp::WeatherStop))(reinterpret_cast<void*>(g_weatherObject), &flag, 1);
 	WeatherField<uint32_t>(0x64) = ownHandle;
 	WeatherField<int32_t>(0x68)  = ownType;
 }
@@ -4608,7 +4622,7 @@ void QueueImpact(int slot) {
 	job.vtable = kJobVtable;
 	job.own[0] = static_cast<uint64_t>(kMaxPatches + slot);
 	job.inUse  = 1;
-	reinterpret_cast<QueueJobFn>(g_base + kQueueJob)(reinterpret_cast<void*>(g_base + kEntityWorld), kNoHandle, &job, 1);
+	reinterpret_cast<QueueJobFn>(G(gp::QueueJob))(reinterpret_cast<void*>(G(gp::EntityWorld)), kNoHandle, &job, 1);
 }
 
 void UpdateImpacts(uint64_t now, int level) {
@@ -4876,7 +4890,7 @@ void UpdateWeather(uint64_t now, int level, const StormKind* storm, int layers) 
 		}
 		if (g_weatherOn) {
 			uint8_t flag = 1;
-			reinterpret_cast<WeatherFn>(g_base + kWeatherStop)(weather, &flag, 1);
+			reinterpret_cast<WeatherFn>(G(gp::WeatherStop))(weather, &flag, 1);
 			g_weatherOn = false;
 		}
 		g_weatherKind                = -1;
@@ -4927,7 +4941,7 @@ void UpdateWeather(uint64_t now, int level, const StormKind* storm, int layers) 
 	// for the storm): to the game they are all "snow", so it has to be stopped first
 	if (g_weatherOn && kind != g_weatherKind) {
 		uint8_t flag = 1;
-		reinterpret_cast<WeatherFn>(g_base + kWeatherStop)(weather, &flag, 1);
+		reinterpret_cast<WeatherFn>(G(gp::WeatherStop))(weather, &flag, 1);
 		g_weatherOn      = false;
 		g_weatherSetType = -2;
 	}
@@ -4956,7 +4970,7 @@ void UpdateWeather(uint64_t now, int level, const StormKind* storm, int layers) 
 				int32_t type;
 				float   intensity;
 			} params { type, static_cast<float>(amount) / 100.0f };
-			reinterpret_cast<WeatherFn>(g_base + kWeatherUpdate)(weather, &params, 1);
+			reinterpret_cast<WeatherFn>(G(gp::WeatherUpdate))(weather, &params, 1);
 			if (g_snowSwapped && WeatherField<uint8_t>(0x60) == 0) {
 				RestoreSnowString(); // nothing had to be created (it is already there), or it was made on the spot
 			}
@@ -4980,7 +4994,7 @@ void UpdateWeather(uint64_t now, int level, const StormKind* storm, int layers) 
 		}
 	} else if (g_weatherOn) {
 		uint8_t flag = 1;
-		reinterpret_cast<WeatherFn>(g_base + kWeatherStop)(weather, &flag, 1);
+		reinterpret_cast<WeatherFn>(G(gp::WeatherStop))(weather, &flag, 1);
 		g_weatherOn      = false;
 		g_weatherSetType = -2;
 	}
@@ -4995,7 +5009,7 @@ std::atomic<bool>          g_falseJobQueued { false };
 
 uintptr_t FindClientPlayer(uint32_t id) {
 	uintptr_t buckets[128] = {}; // type 0 = players
-	if (!SafeRead(g_base + 0x2A23910, &buckets)) {
+	if (!Found(gp::PlayerBuckets) || !SafeRead(G(gp::PlayerBuckets), &buckets)) {
 		return 0;
 	}
 	for (int bucket = 0; bucket < 128; ++bucket) {
@@ -5141,20 +5155,10 @@ void SetUpClientExtras() {
 	if (g_ctx->QueryService(&g_threads) != D2RL::ServiceQueryResult::Success || !D2RL::HasThreadServiceField(g_threads, D2RL::ThreadServiceRequiredSize)) {
 		g_threads = nullptr;
 	}
-	const uint8_t kUpdate[16] = { 0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xec, 0x40, 0x41, 0x0f, 0xb6, 0xf0, 0x48, 0x8b, 0xda, 0x48 };
-	const uint8_t kStop[16]   = { 0x40, 0x55, 0x57, 0x48, 0x8d, 0x6c, 0x24, 0xb1, 0x48, 0x81, 0xec, 0xf8, 0x00, 0x00, 0x00, 0x48 };
-	const uint8_t kStart[16]  = { 0x48, 0x89, 0x5c, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x48, 0x81, 0xec, 0xc0, 0x00 };
-	const auto*   dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(g_base);
-	const auto*   nt  = reinterpret_cast<const IMAGE_NT_HEADERS64*>(g_base + dos->e_lfanew);
-	g_weatherReady = nt->FileHeader.TimeDateStamp == kImageStamp && g_ctx->CheckExpectedBytes(kWeatherUpdate, kUpdate, sizeof(kUpdate))
-		&& g_ctx->CheckExpectedBytes(kWeatherStop, kStop, sizeof(kStop)) && g_ctx->CheckExpectedBytes(kWeatherStart, kStart, sizeof(kStart));
+	g_weatherReady = Found(gp::WeatherUpdate) && Found(gp::WeatherStop) && Found(gp::WeatherStart) && Found(gp::WeatherHub);
 	Log("weather: %s", g_weatherReady ? (g_config.weatherEnabled != 0 ? "on - the game's own rain and snow, always falling outdoors" : "available, switched off in the config")
 										: "off - weather code does not look as expected");
-	const uint8_t kSpawn[16]    = { 0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x6c, 0x24, 0x18, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56 };
-	const uint8_t kQueue[16]    = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57 };
-	const uint8_t kGetRender[16] = { 0x48, 0x83, 0xec, 0x28, 0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x8b, 0x0d, 0x75 };
-	g_fieldReady = g_weatherReady && g_ctx->CheckExpectedBytes(kSpawnEffect, kSpawn, sizeof(kSpawn)) && g_ctx->CheckExpectedBytes(kQueueJob, kQueue, sizeof(kQueue))
-		&& g_ctx->CheckExpectedBytes(kRenderer, kGetRender, sizeof(kGetRender));
+	g_fieldReady = g_weatherReady && Found(gp::SpawnEffect) && Found(gp::QueueJob) && Found(gp::Renderer) && Found(gp::EntityWorld) && Found(gp::TransformType);
 	{
 		// what a read of the game's memory costs on this system, for anyone tuning or debugging
 		LARGE_INTEGER frequency {}, from {}, to {};
@@ -5336,18 +5340,14 @@ bool SetUpStorm() {
 	}
 
 	// sky flash: only when the code that reads these fields looks as expected
-	const uint8_t kSetTime[16]  = { 0xf3, 0x0f, 0x11, 0x89, 0x94, 0x01, 0x00, 0x00, 0x44, 0x89, 0x81, 0x90, 0x01, 0x00, 0x00, 0xc3 };
-	const uint8_t kOverride[7]  = { 0x80, 0xb8, 0x09, 0x19, 0x01, 0x00, 0x00 };
-	const auto*   dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(g_base);
-	const auto*   nt  = reinterpret_cast<const IMAGE_NT_HEADERS64*>(g_base + dos->e_lfanew);
-	g_skyReady = nt->FileHeader.TimeDateStamp == kImageStamp && g_ctx->CheckExpectedBytes(0xf5b190, kSetTime, sizeof(kSetTime))
-		&& g_ctx->CheckExpectedBytes(0x7cd8fe, kOverride, sizeof(kOverride));
+	// SetTime and OverrideRead are the game code that uses the renderer fields the sky flash writes
+	g_skyReady = Found(gp::SetTime) && Found(gp::OverrideRead) && Found(gp::RendererPointer);
 	Log("storm: sky flash %s", g_skyReady ? (g_config.skyFlash != 0 ? "on" : "available, switched off in the config") : "off - renderer code does not look as expected");
 	if (g_skyReady) {
 		const D2RL::PluginApi*       api   = g_ctx->GetApi();
-		D2RL::InlineHookRegistration blend = D2RL::MakeInlineHook(kBlendRva, kBlendEntry, sizeof(kBlendEntry), reinterpret_cast<void*>(&BlendHook),
+		D2RL::InlineHookRegistration blend = D2RL::MakeInlineHook(static_cast<uint32_t>(G(gp::Blend) - g_base), kBlendEntry, sizeof(kBlendEntry), reinterpret_cast<void*>(&BlendHook),
 			reinterpret_cast<void**>(&g_originalBlend));
-		const bool hooked = api != nullptr && D2RL::ApiInstallInlineHook(api) != nullptr && D2RL::ApiInstallInlineHook(api)(g_ctx, &blend) && g_originalBlend != nullptr;
+		const bool hooked = Found(gp::Blend) && api != nullptr && D2RL::ApiInstallInlineHook(api) != nullptr && D2RL::ApiInstallInlineHook(api)(g_ctx, &blend) && g_originalBlend != nullptr;
 		Log("storm: %s", hooked ? "lightning and sandstorms show through terror zones and other lighting events"
 			: "could not hook the lighting blend - in terror zones the flash and the sandstorm look stay hidden");
 	}
@@ -5822,7 +5822,7 @@ constexpr D2RL::PluginInfo kPluginInfo {
 	.abiVersion  = D2RL_PLUGIN_ABI_VERSION,
 	.id          = "horror-night",
 	.name        = "A Darker Atmosphere",
-	.version     = "1.5.1",
+	.version     = "1.6.0",
 	.author      = "Latedozer",
 	.description = "Phantom monsters that cannot be killed and vanish on a timer, lightning and thunder, sandstorms in the Act 2 desert, ash storms with meteors in Act 4, and blizzards with falling ice in Act 5.",
 	.flags       = D2RL::PluginFlags::Shared | D2RL::PluginFlags::NativeHooks,
@@ -5850,6 +5850,7 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
 	Log("A Darker Atmosphere %s loading (D2R %s, SDK %s)", kPluginInfo.version, context->buildVersion != nullptr ? context->buildVersion : "?", D2RL_SDK_VERSION);
 	LoadConfig();
 	DefaultLevelInfo();
+	FindGameCode();
 	SetUpServer();
 	SetUpStorm();
 	static_cast<void>(context->RegisterConsoleCommand("horror", OnConsole, "A Darker Atmosphere: status, toggle, spawn, haunt, strike, rainstorm, stormfx, stormfield, sand, fx, field, monsoon, rainfx, rainfield, ash, ashfx, ashfield, meteor, blizzard, snowfx, snowfield, ice, impact, probe"));
