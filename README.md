@@ -208,9 +208,8 @@ the code is moved; `make_patterns.py` itself checks every pattern against each d
   distances and data references are left out of the compare, so it survives D2RLoader moving its
   stub table and a game patch moving functions; everything else, struct offsets included, must be
   equal. A pattern found nowhere or in more than one place switches the features that need it off,
-  with a log line naming it. Written against D2R 3.4.95041 (image `0x6AB3782C`, D2RLoader 1.3.1);
-  checked against D2RLoader 1.4.0 preview.9. A game patch that changes the hooked code itself still
-  needs the patterns updated.
+  with a log line naming it. Written against D2R 3.4.95041 (image `0x6AB3782C`, D2RLoader 1.3.1).
+  A game patch that changes the hooked code itself still needs the patterns updated.
 - Single player is what it was built and tested for. The plugin is marked as shared, so both TCP/IP
   players need the same version.
 - Other plugins that hook the same functions (the game frame, monster target search, the lighting
