@@ -185,7 +185,10 @@ function makeAshstorm(def) {
   if (!data) return;
   if (typeof data.depthFogDensity === 'number') {
     data.depthFogColor = { ...ashLook.far }; // the ash further off
-    data.depthFogDensity = Math.max(data.depthFogDensity, 1 + 2.5 * ashThick);
+    // As thick as the City of the Damned's at the default thickness (its own distance fog, 10,
+    // the mod only colours): the River of Flame and the Chaos Sanctuary have none of their own,
+    // so with less their storm looked lighter than the City's.
+    data.depthFogDensity = Math.max(data.depthFogDensity, 4 * (1 + 2.5 * ashThick));
   }
   if (typeof data.heightFogDensity === 'number') {
     data.heightFogColor = { ...ashLook.low }; // ash and smoke along the ground, caught by your light
@@ -285,7 +288,7 @@ FAMILIES.forEach((family) => {
       out = JSON.parse(JSON.stringify(night));
       if (stage !== 'night') {
         // keep the original entity ids of the file being replaced
-        const original = D2RMM.readJson(visPath(family + '_' + stage));
+        const original = D2RMM.readJson(visPath(family + '_' + stage)) || {};
         (original.entities || []).forEach((e, i) => {
           if (out.entities[i] && out.entities[i].name === e.name) out.entities[i].id = e.id;
         });
@@ -293,6 +296,7 @@ FAMILIES.forEach((family) => {
       }
     } else {
       out = D2RMM.readJson(visPath(family + '_' + stage));
+      if (!out || !out.entities) return; // a stage file this game (or another mod) does not have
     }
     darken(out, amount);
     addFog(out);
@@ -660,6 +664,66 @@ if (iceOn) {
       hd.hnicefall = 'glacial_spike'; // the Sorceress' Glacial Spike, coming down
       hd.hnice = 'null';
       hd.hnicehit = ICE_MARKERS[config.iceMarker] || ICE_MARKERS.ice;
+      D2RMM.writeJson(hdFile, hd);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dust devils: harmless copies of the Druid's Tornado that the plugin stands up around you during
+// an Act 2 sandstorm. The game draws them, moves them and plays their sound; the plugin drains a
+// player who is inside one, never to death. They hit nothing and nothing blocks them.
+// A missile's speed is a whole number in its row (Vel, which the client reads from its own copy of
+// the table), so there is a row for each speed from 0 (stands where it formed) to 8:
+//   hndevila  Vel 0   hndevilb  Vel 1   ...   hndevili  Vel 8
+// (letters, not digits: a name ending in a digit finds no HD look). The plugin finds them by
+// Param4 = 7777 and Param5 = 4250, and picks the one nearest its devil_speed; how long one stands
+// is the plugin's (its devil_life), sent with the missile.
+const DEVIL_SPEEDS = 9;
+if (sandOn) {
+  const missilesFile = 'global\\excel\\missiles.txt';
+  const missiles = D2RMM.readTsv(missilesFile);
+  const base = missiles.rows.find((r) => r.Missile === 'tornado');
+  if (base && !missiles.rows.some((r) => /^hndevil/.test(r.Missile))) {
+    for (let speed = 0; speed < DEVIL_SPEEDS; speed++) {
+      const row = { ...base, Missile: 'hndevil' + 'abcdefghi'[speed] };
+      const set = (column, value) => {
+        if (missiles.headers.includes(column)) row[column] = String(value);
+      };
+      set('*ID', missiles.rows.length);
+      set('pSrvDoFunc', 1); // the plain move: the Tornado's own (27) hurts what is near it
+      set('Param1', '');
+      set('Param2', '');
+      set('Param4', 7777);
+      set('Param5', 4250);
+      set('Vel', speed);
+      set('MaxVel', speed);
+      set('Range', 1500); // 60 s, the longest devil_life; the plugin sends the real length
+      set('CollideType', 0);
+      set('CollideKill', 0);
+      set('LastCollide', 0);
+      set('ClientCol', 0);
+      set('ClientSend', 1); // without this the server never tells the client about it
+      set('NextHit', 0);
+      set('NextDelay', '');
+      set('CanSlow', 0);
+      set('ReturnFire', 0);
+      set('GetHit', 0);
+      set('KnockBack', 0);
+      set('Skill', 'Tornado'); // like the bolt: an HD look may hide itself without its skill
+      for (const c of ['pSrvHitFunc', 'pSrvDmgFunc', 'ResultFlags', 'HitFlags', 'HitClass', 'sHitPar1', 'sHitPar2', 'sHitPar3', 'MinDamage', 'MaxDamage', 'EMin', 'EMax', 'EType', 'ELen', 'HitSound', 'SubMissile1', 'SubMissile2', 'SubMissile3', 'HitSubMissile1', 'HitSubMissile2', 'HitSubMissile3', 'HitSubMissile4', 'CltHitSubMissile1', 'CltHitSubMissile2', 'CltHitSubMissile3', 'CltHitSubMissile4'])
+        set(c, '');
+      for (let i = 1; i <= 5; i++) {
+        for (const c of ['MinLevDam', 'MaxLevDam', 'MinELev', 'MaxELev']) set(c + i, '');
+      }
+      missiles.rows.push(row);
+    }
+    D2RMM.writeTsv(missilesFile, missiles);
+
+    const hdFile = 'hd\\missiles\\missiles.json';
+    const hd = D2RMM.readJson(hdFile);
+    if (hd) {
+      for (let speed = 0; speed < DEVIL_SPEEDS; speed++) hd['hndevil' + 'abcdefghi'[speed]] = hd.tornado || 'expansion_tornado';
       D2RMM.writeJson(hdFile, hd);
     }
   }

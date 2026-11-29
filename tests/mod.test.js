@@ -96,7 +96,8 @@ const keyLight = (def) => def.entities.find((e) => e.name === 'global_key_light'
 
 // ---- everything on (the defaults) -------------------------------------------------------
 {
-  const out = run(defaults(modInfo.config));
+  check('as shipped the phantom rows are off, like the plugin\'s phantoms', defaults(modInfo.config).phantoms === false);
+  const out = run({ ...defaults(modInfo.config), phantoms: true });
   const { table, options } = levelTable(out('global\\excel\\d2rloader\\horror-night\\levels.tsv'));
   check('options line says what was installed', options === '#mod\talwaysNight=1\tskyFlash=1\tsandstorm=1\tashstorm=1\tblizzard=1\tmonsoon=1', JSON.stringify(options));
   check('every level line has nine columns', [...table.values()].every((l) => l.cells === 9));
@@ -174,6 +175,9 @@ const keyLight = (def) => def.entities.find((e) => e.name === 'global_key_light'
     check('...and its other stages stay the calm night', dusk.heightFogDensity === calm.heightFogDensity && dusk.windScale === calm.windScale);
   }
   const ash = visData(out('hd\\env\\vis\\act4_lava_day.json'));
+  const cityAsh = visData(out('hd\\env\\vis\\act4_mesa_day.json'));
+  check('the River of Flame\'s storm is as thick in the distance as the City of the Damned\'s', ash.depthFogDensity === cityAsh.depthFogDensity && ash.depthFogDensity === 10,
+    ash.depthFogDensity + ' / ' + cityAsh.depthFogDensity);
   const ashKey = keyLight(out('hd\\env\\vis\\act4_lava_day.json')).color;
   check('default look: grey-brown ash lit red-orange', ash.heightFogColor.x > ash.heightFogColor.y && ash.heightFogColor.y > ash.heightFogColor.z && ashKey.x === 1 && ashKey.y > ashKey.z && ashKey.y < 0.7,
     JSON.stringify(ash.heightFogColor) + ' ' + JSON.stringify(ashKey));
@@ -319,7 +323,7 @@ const keyLight = (def) => def.entities.find((e) => e.name === 'global_key_light'
   check('a look this version does not know falls back to the default', unknown.key.x === 1 && unknown.key.y === 0.5);
   const thin = visData(run({ ...defaults(modInfo.config), ashThickness: 10 })('hd\\env\\vis\\act4_lava_day.json'));
   const thick = visData(run({ ...defaults(modInfo.config), ashThickness: 100, ashVolumetric: true })('hd\\env\\vis\\act4_lava_day.json'));
-  check('ash thickness setting scales the fog', thin.depthFogDensity < 1.5 && thick.depthFogDensity === 3.5 && thin.heightFogDensity < thick.heightFogDensity, thin.depthFogDensity + ' / ' + thick.depthFogDensity);
+  check('ash thickness setting scales the fog', thin.depthFogDensity === 5 && thick.depthFogDensity === 14 && thin.heightFogDensity < thick.heightFogDensity, thin.depthFogDensity + ' / ' + thick.depthFogDensity);
   check('volumetric smoke option switches the volumetric fog on', thick.fogDensity === 1);
 }
 
@@ -402,6 +406,30 @@ const keyLight = (def) => def.entities.find((e) => e.name === 'global_key_light'
   const noIce = run({ ...defaults(modInfo.config), blizzardIce: false });
   check('falling ice off: no ice rows, the blizzard still marked', !noIce('global\\excel\\missiles.txt').rows.some((r) => /^hnice/.test(r.Missile))
     && levelTable(noIce('global\\excel\\d2rloader\\horror-night\\levels.tsv')).table.get(110).blizzard === 1);
+}
+
+// ---- the dust devils: copies of the Druid's Tornado ------------------------------------------
+{
+  const out = run(defaults(modInfo.config));
+  const missiles = out('global\\excel\\missiles.txt');
+  const devils = missiles.rows.filter((r) => /^hndevil/.test(r.Missile));
+  const real = missiles.rows.find((r) => r.Missile === 'tornado');
+  check('nine dust devil rows, one for each speed 0-8, marked for the plugin, letter-only names',
+    devils.length === 9 && devils.every((r, i) => r.Missile === 'hndevil' + 'abcdefghi'[i] && r.Vel === String(i) && r.MaxVel === String(i) && r.Param4 === '7777' && r.Param5 === '4250' && !/\d$/.test(r.Missile)),
+    JSON.stringify(devils.map((r) => r.Missile + ':' + r.Vel)));
+  const serverColumns = ['pSrvHitFunc', 'pSrvDmgFunc', 'ResultFlags', 'HitFlags', 'HitClass', 'SubMissile1', 'HitSubMissile1', 'EType', 'EMin', 'EMax', 'MinDamage', 'MaxDamage', 'HitSound', 'Param1', 'Param2'];
+  check('they hit nothing, hurt nothing and nothing blocks them: the plain move, no collision',
+    devils.every((r) => serverColumns.every((c) => (r[c] || '') === '') && r.pSrvDoFunc === '1' && r.CollideType === '0' && r.ClientCol === '0' && r.CollideKill === '0'
+      && r.GetHit === '0' && r.ReturnFire === '0' && r.KnockBack === '0' && r.CanSlow === '0'), JSON.stringify(serverColumns.map((c) => devils[0][c])));
+  check("they keep the Tornado's look and sound, are sent to the client, and last up to a minute",
+    devils.every((r) => r.pCltDoFunc === real.pCltDoFunc && r.CelFile === real.CelFile && r.TravelSound === 'druid_tornado' && r.ClientSend === '1' && r.Range === '1500' && r.Skill === 'Tornado'));
+  check('the real Tornado is untouched', real.pSrvDoFunc === '27' && real.Vel === '8' && real.Param4 !== '7777' && real.CollideType === '3');
+  const hd = out('hd\\missiles\\missiles.json');
+  check("HD: every dust devil row shows the Tornado's look", devils.every((r) => hd[r.Missile] === 'expansion_tornado'), JSON.stringify(devils.map((r) => hd[r.Missile])));
+  const ids = missiles.rows.map((r) => r['*ID']).filter((id) => id !== '');
+  check('row numbers stay in step', new Set(ids).size === ids.length && devils.every((r) => r['*ID'] === String(missiles.rows.indexOf(r))));
+  const noSand = run({ ...defaults(modInfo.config), sandstormEnabled: false })('global\\excel\\missiles.txt');
+  check('sandstorms off: no dust devil rows', !noSand.rows.some((r) => /^hndevil/.test(r.Missile)));
 }
 
 console.log(failures ? failures + ' check(s) FAILED' : 'all checks passed');

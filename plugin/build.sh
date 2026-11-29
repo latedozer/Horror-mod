@@ -25,5 +25,5 @@ fi
 x86_64-w64-mingw32-windres -I "$SDK" horror-night.rc -O coff -o build/resources.o
 x86_64-w64-mingw32-g++ -std=c++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti -Wno-unknown-pragmas -I "$SDK" -I $CASC/src "${CASC_DEFS[@]}" \
   -shared -s -static -static-libgcc -static-libstdc++ \
-  -o build/d2rl-horror-night.dll horror_night.cpp game_sounds.cpp build/resources.o build/casclib/libcasc.a -lwinmm -lws2_32
+  -o build/d2rl-horror-night.dll horror_night.cpp game_sounds.cpp build/resources.o build/casclib/libcasc.a -lwinmm -lws2_32 -lshell32 -lole32 -luuid
 ls -la build/d2rl-horror-night.dll

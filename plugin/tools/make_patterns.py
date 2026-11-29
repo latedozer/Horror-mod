@@ -45,8 +45,14 @@ SITES = [
     ("Blend", 0xf58c40, "hook"), ("SetTime", 0xf5b190, "func"), ("OverrideRead", 0x7cd8fe, "site"),
     ("RendererPointer", 0x34f6480, "data"), ("WeatherHub", 0x2a9aef0, "data"), ("EntityWorld", 0x2677170, "data"),
     ("TransformType", 0x2a978dc, "data"), ("PlayerBuckets", 0x2a23910, "data"),
+    ("SoundChannels", 0x246ca30, "data"),
 ]
 MIN_LEN, MAX_LEN = 24, 160
+# A function the plugin hooks gets a longer pattern than the shortest unique one: into its body,
+# so that if the function itself is rewritten by a patch a different function with the same
+# opening cannot become the match. It grows while every dump given still has it exactly once
+# (a check dump whose code differs further in stops the growth there).
+HOOK_LEN = 64
 
 
 class Image:
@@ -239,6 +245,29 @@ def pattern_at(img, rva, kind):
             raise SystemExit("%x: function %x-%x too small for a unique pattern" % (rva, fb, fe))
 
 
+def grow_hook(ref, checks, rva, data, mask, hooks):
+    """A hooked function's pattern, grown instruction by instruction from its entry toward
+    HOOK_LEN while it stays unique in the reference and in every check dump."""
+    f = ref.func_of(rva)
+    if f is None:
+        return data, mask
+    insns = [x for x in decode(ref, rva, min(f[1], rva + MAX_LEN))]
+    best = (data, mask)
+    used = 0
+    for n in range(1, len(insns) + 1):
+        run = insns[:n]
+        lo, hi = run[0][0], run[-1][0] + len(run[-1][1])
+        d, m = build(ref, run, lo, hi)
+        if len(d) <= len(best[0]):
+            continue
+        if find_all(ref, d, m, hooks=hooks) != [lo] or any(len(find_all(img, d, m, hooks=hooks)) != 1 for img in checks):
+            break
+        best = (d, m)
+        if len(d) >= HOOK_LEN:
+            break
+    return best
+
+
 def data_refs(img, targets):
     """{target: [(insn_end_rva, disp_rva)]} - rip-relative references in .text (any imm size)."""
     lo, hi = img.text
@@ -272,6 +301,8 @@ def main():
     for name, rva, kind in SITES:
         if kind in ('func', 'site', 'hook'):
             data, mask, off, hooks = pattern_at(ref, rva, kind)
+            if kind == 'hook':
+                data, mask = grow_hook(ref, imgs[1:], rva, data, mask, hooks)
             results.append(dict(name=name, kind=kind, rva=rva, data=data, mask=mask, site=off, disp=-1, end=-1, hooks=hooks))
         elif kind == 'stub':
             # the game's direct calls to the stub; use the first whose call site gives a unique pattern

@@ -669,6 +669,7 @@ struct FakeGame {
 	float     lastIntensity = -1.0f;
 	int       updates = 0;
 	std::vector<uint32_t>   stopped;
+	std::vector<uint8_t>    stopFlags; // the flag of each stop that removed something: 1 at once, 0 fading out
 	std::vector<FakeEffect> effects;         // by table index - 5
 	std::vector<Job>        queue;           // jobs waiting in the entity world
 	const char*             refuse = nullptr; // an effect the game cannot create at a place
@@ -701,6 +702,8 @@ struct FakeGame {
 		transforms[nextIndex][28] = x; // the world matrix's translation, at +0x70
 		transforms[nextIndex][29] = y;
 		transforms[nextIndex][30] = z;
+		const uint32_t none = 0xfffff; // no parent: it can be moved
+		memcpy(reinterpret_cast<uint8_t*>(transforms[nextIndex]) + 0xc0, &none, 4);
 		table[nextIndex++] = handle;
 		return handle;
 	}
@@ -773,6 +776,10 @@ struct FakeGame {
 			reinterpret_cast<InvokeFn>(const_cast<void*>(job.vtable[1]))(&job, nullptr, nullptr);
 			reinterpret_cast<DestroyFn>(const_cast<void*>(job.vtable[0]))(&job, 0);
 		}
+		// an effect is drawn where its world matrix is: one that was moved is there now
+		for (uint32_t index = 5; index < nextIndex; ++index) {
+			memcpy(effects[index - 5].position, &transforms[index][28], sizeof(effects[index - 5].position));
+		}
 	}
 };
 FakeGame g_fake;
@@ -780,7 +787,12 @@ FakeGame g_fake;
 void FakeUpdate(void*, void* params, uint8_t) {
 	g_fake.Update(*static_cast<int32_t*>(params), *reinterpret_cast<float*>(static_cast<char*>(params) + 4));
 }
-void FakeStop(void*, void*, uint8_t) { g_fake.Stop(); }
+void FakeStop(void*, void* flag, uint8_t) {
+	if (g_fake.Alive(g_fake.Handle())) {
+		g_fake.stopFlags.push_back(*static_cast<uint8_t*>(flag));
+	}
+	g_fake.Stop();
+}
 void* FakeRenderer() { return &g_fake; }
 uint32_t FakeSpawn(void*, const char* path, const float* matrix, uint32_t, const char*, uint8_t) {
 	if (g_fake.refuse != nullptr && strcmp(path, g_fake.refuse) == 0) {
@@ -1256,15 +1268,34 @@ void TestWeather() {
 	// the player walks: one cell, then another
 	g_fake.MovePlayer(1010.0f + spacing, 5.0f, 2030.0f);
 	settle(41, 3);
-	Check(g_fake.AliveCount(first) == 12 && g_fake.stopped.size() == stoppedWhenSettled, "the player walks one cell: new patches ahead, the ones behind are kept for now");
-	g_fake.MovePlayer(1010.0f + 2 * spacing, 5.0f, 2030.0f);
-	settle(41, 3);
-	Check(g_fake.AliveCount(first) == 12 && g_fake.AliveCount(second) == 12 && g_fake.stopped.size() == stoppedWhenSettled + 9, "another cell: more ahead, and the column two cells behind is removed");
+	Check(g_fake.AliveCount(first) == 9 && g_fake.stopped.size() == stoppedWhenSettled, "the player walks one cell: the column left behind is moved ahead, nothing removed");
+	{
+		const size_t made = g_fake.effects.size();
+		g_fake.MovePlayer(1010.0f + 2 * spacing, 5.0f, 2030.0f);
+		settle(41, 3);
+		Check(g_fake.AliveCount(first) == 9 && g_fake.AliveCount(second) == 9 && g_fake.stopped.size() == stoppedWhenSettled && g_fake.effects.size() == made,
+			"another cell: again moved, nothing removed and nothing created");
+		bool ahead = true;
+		for (uint32_t index = 5; index < g_fake.nextIndex; ++index) {
+			const FakeEffect& effect = g_fake.effects[index - 5];
+			if (table[index] != 0 && !effect.fromWeather) {
+				const int column = static_cast<int>(std::floor(effect.position[0] / spacing)) - static_cast<int>(std::floor((1010.0f + 2 * spacing) / spacing));
+				ahead = ahead && column >= -1 && column <= 1;
+			}
+		}
+		Check(ahead, "...every patch now in the field around the player");
+	}
 	Check(g_fake.Handle() == marker && g_fake.Alive(marker) && g_fake.Type() == 1, "removing patches leaves the game's own marker as it was");
 
 	// dying down
+	const size_t flagsBefore = g_fake.stopFlags.size();
 	settle(41, 1);
-	Check(g_fake.AliveCount(first) == 12 && g_fake.AliveCount(second) == 0 && g_fake.AliveCount(third) == 0, "storm dies down: the later effects go, the first stays");
+	Check(g_fake.AliveCount(first) == 9 && g_fake.AliveCount(second) == 0 && g_fake.AliveCount(third) == 0, "storm dies down: the later effects go, the first stays");
+	bool faded = g_fake.stopFlags.size() > flagsBefore;
+	for (size_t i = flagsBefore; i < g_fake.stopFlags.size(); ++i) {
+		faded = faded && g_fake.stopFlags[i] == 0;
+	}
+	Check(faded, "...fading out the way the game ends its own weather (its stop with flag 0), not cut off");
 
 	// settings changed while it blows
 	g_config.sand.fieldRadius = 0;
@@ -1272,10 +1303,10 @@ void TestWeather() {
 	Check(g_fake.AliveCount(first) <= 9 && g_fake.AliveCount(first) >= 1, "a smaller field: patches beyond it are removed");
 	g_config.sand.fieldRadius = 2;
 	settle(41, 1);
-	Check(g_fake.AliveCount(first) == 25, "a larger field: 5 by 5");
+	Check(g_fake.AliveCount(first) == 21, "a larger field: 5 by 5 less its four corners (the field is a diamond on screen)");
 	g_config.sand.layer[0] = 8;
 	settle(41, 1);
-	Check(g_fake.AliveCount(first) == 0 && g_fake.AliveCount(kSandEffects[8].path) == 25, "another effect chosen: the old patches go, the new ones come");
+	Check(g_fake.AliveCount(first) == 0 && g_fake.AliveCount(kSandEffects[8].path) == 21, "another effect chosen: the old patches go, the new ones come");
 	g_config = Still();
 
 	// how fast the field fills in
@@ -1335,7 +1366,7 @@ void TestWeather() {
 		float       x = 1010.0f, z = 2030.0f;
 		bool        whole = true;
 		settle(41, 3); // the 147 patches of the new field, 25 at a time
-		Check(g_fake.AliveCount(first) == 49 && g_fake.AliveCount(second) == 49 && g_fake.AliveCount(third) == 49, "a 7 by 7 field of three effects: 147 patches");
+		Check(g_fake.AliveCount(first) == 37 && g_fake.AliveCount(second) == 37 && g_fake.AliveCount(third) == 37, "a 7 by 7 field of three effects, less its corners: 111 patches");
 		for (int step = 0; step < 10; ++step) {
 			x += dense;
 			z += dense;
@@ -1359,9 +1390,10 @@ void TestWeather() {
 						cells[column + 3][row + 3] = true;
 					}
 				}
-				for (const auto& column : cells) {
-					for (const bool cell : column) {
-						whole = whole && cell;
+				for (int column = -3; column <= 3; ++column) {
+					for (int row = -3; row <= 3; ++row) {
+						const bool inShape = std::abs(column) + std::abs(row) <= 4; // the diamond
+						whole = whole && (!inShape || cells[column + 3][row + 3]);
 					}
 				}
 			}
@@ -1525,10 +1557,15 @@ void TestWeather() {
 				g_patchesUp.load(), most, static_cast<double>(g_fake.effects.size() - created) / (tenths / 10.0), seconds() * 1e6 / (tenths / 10.0), worst);
 		};
 		run("standing", 200, 0.0f);
+		const size_t madeBefore = g_fake.effects.size(), stoppedBefore = g_fake.stopped.size();
 		run("running straight for a minute", 600, 3.4f);
+		Check(g_config.ash.fieldMove == 1 && g_fake.effects.size() - madeBefore > 300 && g_fake.stopped.size() - stoppedBefore > 300,
+			"ash storm, running: its fog, haze, glow and smoke (they never die away) are made anew ahead, not moved");
+		Check(Lingers(kAshEffects[9]) && Lingers(kAshEffects[17]) && Lingers(kAshEffects[14]) && !Lingers(kAshEffects[6]) && !Lingers(kSandEffects[5]),
+			"...the fog, lava glow and smoke column linger; ash and embers and the sand do not (they are moved)");
 		run("standing after that for 20 s", 200, 0.0f);
 		// the whole field going at once is spread over passes
-		Check(g_patchesUp.load() == 605, "(the shipped ash field is whole: 605 patches)");
+		Check(g_patchesUp.load() == 185, "(the shipped ash field is whole: 185 patches, 37 of each of 5 effects)");
 		const size_t before = g_fake.stopped.size();
 		now += 1000;
 		UpdateWeather(now, 105, &g_storms[kStormAsh], 0);
@@ -1540,7 +1577,7 @@ void TestWeather() {
 			UpdateWeather(now, 105, &g_storms[kStormAsh], 0);
 			++passes;
 		}
-		Check(g_fake.stopped.size() - before == 606 && passes == 10, "...and all 605 within a second (10 passes)");
+		Check(g_fake.stopped.size() - before == 186 && passes == 3, "...and all 185 within 0.3 s (3 passes)");
 		for (int i = 0; i < 12; ++i) {
 			now += 1000;
 			UpdateWeather(now, 105, &g_storms[kStormAsh], 0);
@@ -1836,6 +1873,12 @@ void TestWeather() {
 		memcpy(reinterpret_cast<uint8_t*>(t) + 0xc0, &none, 4);
 		table[index] = 0;
 		Check(!MoveEntity(handle, on) && t[28] == 13.0f, "...and so is one the game has removed");
+		const uint32_t none2 = 0xfffff;
+		memcpy(reinterpret_cast<uint8_t*>(t) + 0xc0, &none2, 4);
+		table[index] = handle;
+		const float jump[3] = { 300.0f, 1.0f, -50.0f };
+		Check(MoveEntity(handle, jump, true) && t[28] == 300.0f && t[30] == -50.0f && t[44] == 300.0f && t[46] == -50.0f && t[32] == 2.0f,
+			"a field patch jumping to its new cell: last frame's place is the new one as well, so nothing is spread along the way");
 	}
 	g_base         = savedBase;
 	g_config       = Config {};
@@ -1851,6 +1894,10 @@ struct ServerShot {
 	int32_t  x;
 	int32_t  y;
 	uint32_t frame;
+	uint32_t flags;
+	int32_t  tx;
+	int32_t  ty;
+	int32_t  range;
 };
 struct ServerFakes {
 	int      iterations = 0; // player walks
@@ -1863,20 +1910,34 @@ struct ServerFakes {
 	int32_t  maxLife     = 100 * 256;
 	int      lifeSets    = 0;
 	uint32_t player[8]   = { 0, 0, 1, 1 }; // type 0 (player), id 1, mode 1 (neutral)
+	uint32_t other[8]    = { 0, 0, 2, 1 }; // a second player (id 2), first in the game's list when "second" is on
+	bool     second      = false;
 	uint8_t  room[64]    = {};
 	uint32_t missile[8]  = { 3, 0, 99, 1 };
+	bool     missileFails = false;           // the game makes no missile
+	bool     missileAlive = true;            // FindUnit still finds it
+	int32_t  missilePos[2] = { 0, 0 };       // where the game has it
+	int      forgotten     = 0;              // RoomForget calls (clients told a unit is gone)
+	uint32_t forgotType    = 0;
+	uint32_t forgotId      = 0;
+	int      removed       = 0;              // RemoveUnit calls
 	std::vector<ServerShot> shots;
 } g_server;
 
 void FakeIterPlayers(Game* game, PlayerCallback callback, void* user) {
 	++g_server.iterations;
+	if (g_server.second) {
+		callback(game, g_server.other, user);
+	}
 	callback(game, g_server.player, user);
 }
 Room*    FakeUnitRoom(Unit*) { return g_server.room; }
-void     FakeUnitPos(Unit*, int32_t* xy) {
-	xy[0] = g_server.position[0];
-	xy[1] = g_server.position[1];
+void     FakeUnitPos(Unit* unit, int32_t* xy) {
+	const bool missile = unit == static_cast<Unit*>(g_server.missile);
+	xy[0] = missile ? g_server.missilePos[0] : g_server.position[0];
+	xy[1] = missile ? g_server.missilePos[1] : g_server.position[1];
 }
+Unit*    FakeFindUnit(Game*, uint32_t type, uint32_t id) { return type == 3 && id == g_server.missile[2] && g_server.missileAlive ? static_cast<Unit*>(g_server.missile) : nullptr; }
 int32_t  FakeRoomLevel(Room*) { return g_server.level; }
 int32_t  FakeGetStat(Unit*, uint32_t stat, uint16_t) { return stat == 6 ? g_server.life : stat == 7 ? g_server.maxLife : 0; }
 void     FakeSetStat(Unit*, uint32_t stat, int32_t value, uint16_t) {
@@ -1886,6 +1947,17 @@ void     FakeSetStat(Unit*, uint32_t stat, int32_t value, uint16_t) {
 	}
 }
 uint32_t FakeCastId(Game*) { return 1; }
+void     FakeRoomForget(Room*, uint32_t type, uint32_t id) {
+	++g_server.forgotten;
+	g_server.forgotType = type;
+	g_server.forgotId   = id;
+}
+void     FakeRemoveUnit(Game*, Unit* unit) {
+	++g_server.removed;
+	if (unit == static_cast<Unit*>(g_server.missile)) {
+		g_server.missileAlive = false;
+	}
+}
 void*    FakePlayerClient(Unit*) { return g_server.room; }
 void     FakeSendMissile(void*, Game*, Unit*, int32_t) { ++g_server.sent; }
 Unit*    FakeMissileCreate(Game* game, void* params) {
@@ -1895,10 +1967,14 @@ Unit*    FakeMissileCreate(Game* game, void* params) {
 	memcpy(&shot.x, static_cast<uint8_t*>(params) + 0x24, 4);
 	memcpy(&shot.y, static_cast<uint8_t*>(params) + 0x28, 4);
 	memcpy(&shot.skill, static_cast<uint8_t*>(params) + 0x3c, 4);
+	memcpy(&shot.flags, static_cast<uint8_t*>(params) + 0x00, 4);
+	memcpy(&shot.tx, static_cast<uint8_t*>(params) + 0x2c, 4);
+	memcpy(&shot.ty, static_cast<uint8_t*>(params) + 0x30, 4);
+	memcpy(&shot.range, static_cast<uint8_t*>(params) + 0x5c, 4);
 	shot.frame        = GameFrame(game);
 	g_server.lastRow  = shot.row;
 	g_server.shots.push_back(shot);
-	return g_server.missile;
+	return g_server.missileFails ? nullptr : static_cast<Unit*>(g_server.missile);
 }
 
 // A stand-in game image with only what the bolts and meteors use: anything else the tick called
@@ -1911,6 +1987,7 @@ uint8_t* ServerImage() {
 	PlaceJump(image + kFunctions[kIterPlayers].rva, reinterpret_cast<void*>(&FakeIterPlayers));
 	PlaceJump(image + kFunctions[kUnitRoom].rva, reinterpret_cast<void*>(&FakeUnitRoom));
 	PlaceJump(image + kFunctions[kUnitPos].rva, reinterpret_cast<void*>(&FakeUnitPos));
+	PlaceJump(image + kFunctions[kFindUnit].rva, reinterpret_cast<void*>(&FakeFindUnit));
 	PlaceJump(image + kFunctions[kRoomLevel].rva, reinterpret_cast<void*>(&FakeRoomLevel));
 	PlaceJump(image + kFunctions[kGetStat].rva, reinterpret_cast<void*>(&FakeGetStat));
 	PlaceJump(image + kFunctions[kSetStat].rva, reinterpret_cast<void*>(&FakeSetStat));
@@ -1918,6 +1995,8 @@ uint8_t* ServerImage() {
 	PlaceJump(image + kFunctions[kPlayerClient].rva, reinterpret_cast<void*>(&FakePlayerClient));
 	PlaceJump(image + kFunctions[kSendMissile].rva, reinterpret_cast<void*>(&FakeSendMissile));
 	PlaceJump(image + kFunctions[kCastId].rva, reinterpret_cast<void*>(&FakeCastId));
+	PlaceJump(image + kFunctions[kRoomForget].rva, reinterpret_cast<void*>(&FakeRoomForget));
+	PlaceJump(image + kFunctions[kRemoveUnit].rva, reinterpret_cast<void*>(&FakeRemoveUnit));
 	return image;
 }
 
@@ -1965,6 +2044,27 @@ void TestServerBolts() {
 	++g_flashRequests;
 	run(60);
 	Check(g_server.missiles == 3, "no bolts in town");
+
+	// only where it storms for the player: in the desert (no rain) none falls, unless asked for in the console
+	g_server.level = 41;
+	++g_flashRequests;
+	run(60);
+	Check(g_server.missiles == 3, "no bolts for a player whose own area is not storming (the Rocky Waste)");
+	g_flashAnywhere = true; // horror strike
+	++g_flashRequests;
+	run(60);
+	Check(g_server.missiles == 6, "...but a strike asked for in the console falls there too");
+	g_server.level = 2;
+
+	// rows the missiles table does not have are not handed to the game
+	g_testRow = 99999;
+	run(5);
+	Check(g_server.missiles == 6, "horror test with a row the missiles table does not have fires nothing");
+	g_config.boltRow = 99999;
+	++g_flashRequests;
+	run(60);
+	Check(g_server.missiles == 9 && g_server.lastRow == 742, "bolt_row set to a row the table does not have: the mod's lightning row is used");
+	g_config.boltRow = -1;
 
 	// phantom rows installed, but nothing for them to do: the tick stays on its short path
 	g_classes[3].count       = 1;
@@ -2252,6 +2352,30 @@ void TestServerMeteors() {
 	run(100);
 	Check(g_server.life == 256, "an aimed meteor never kills: 1 life is left");
 
+	// switched off while one falls: it does not land on the player
+	g_config.meteor.damageMin = 5;
+	g_config.meteor.damageMax = 10;
+	g_server.life             = 100 * 256;
+	g_server.lifeSets         = 0;
+	g_server.shots.clear();
+	++g_showers[kShowerMeteor].requests;
+	run(1);
+	const int hitsAimed    = g_showers[kShowerMeteor].hitCount;
+	g_config.pluginEnabled = 0;
+	run(100);
+	g_config.pluginEnabled = 1;
+	Check(hitsAimed == 1 && g_server.lifeSets == 0 && g_showers[kShowerMeteor].hitCount == 0 && g_showers[kShowerMeteor].left == 0 && g_server.shots.size() < 3,
+		"switched off while an aimed meteor falls: no burn, and the rest of the volley is called off");
+
+	// gone into another level (a town shares its neighbour's places) before it lands
+	g_server.shots.clear();
+	++g_showers[kShowerMeteor].requests;
+	run(10);
+	g_server.level = 103; // the Pandemonium Fortress
+	run(100);
+	g_server.level = 105;
+	Check(g_server.lifeSets == 0, "an aimed meteor does not burn a player who has gone into town before it lands");
+
 	g_config.meteor.hits = 0;
 	g_server.shots.clear();
 	g_server.lifeSets = 0;
@@ -2325,6 +2449,7 @@ void TestServerDevils() {
 	KnownPlaces(g_base);
 	g_server                  = ServerFakes {};
 	g_config                  = Config {};
+	g_devilsShowable          = true; // as when the client has the game's weather object
 	char table[] = "#mod\talwaysNight=1\tskyFlash=1\tsandstorm=1\r\n2\t\t\t1\t0\t0\r\n40\t\t\t0\t1\t3\r\n41\t\t\t3\t0\t0\r\n";
 	ParseLevels(table);
 	for (ClassList& classes : g_classes) {
@@ -2484,12 +2609,15 @@ void TestServerDevils() {
 	// none stands up nearer than its reach
 	g_config.devil.minDistance = 2;
 	g_config.devil.maxDistance = 4;
-	g_config.devil.reach       = 10;
+	g_config.devil.reach       = 100; // tenths: 10 tiles
 	NormalizeConfig();
 	Check(g_config.devil.minDistance == 11 && g_config.devil.maxDistance == 11, "the nearest a dust devil stands up is kept outside its reach");
+	g_config.devil.reach = 95; // 9.5 tiles: outside it is 11 tiles, a whole tile clear
+	NormalizeConfig();
+	Check(g_config.devil.minDistance == 11, "...a reach in tenths rounded up to the tile");
 	g_config.devil.minDistance = 6;
 	g_config.devil.maxDistance = 18;
-	g_config.devil.reach       = 4;
+	g_config.devil.reach       = 37;
 
 	// only out in the sand
 	home();
@@ -2508,6 +2636,65 @@ void TestServerDevils() {
 	run(300);
 	Check(asked().empty(), "...but not in town");
 
+	// switched off (Ctrl+H): what stands stops draining at once, and nothing new stands up
+	g_server.level          = 41;
+	g_config.devil.countMin = g_config.devil.countMax = 1;
+	home();
+	++g_devilRequests;
+	run(1);
+	list = asked();
+	if (list.size() == 1) {
+		g_server.position[0] = list[0].x;
+		g_server.position[1] = list[0].y;
+	}
+	run(25);
+	const int drainedBefore = g_server.lifeSets;
+	g_config.pluginEnabled  = 0;
+	run(300);
+	Check(drainedBefore == 1 && g_server.lifeSets == 1 && g_devilCount == 0, "switched off: a standing dust devil stops draining at once and is gone");
+	++g_devilRequests;
+	g_devilForce = 1;
+	run(300);
+	g_config.pluginEnabled = 1;
+	run(2);
+	Check(asked().empty() && g_devilCount == 0, "...and none stands up while it is off (nor what was asked for meanwhile, after)");
+
+	// a town shares its neighbour's places: one at the gate does not reach into Lut Gholein
+	home();
+	++g_devilRequests;
+	run(1);
+	list = asked();
+	if (list.size() == 1) {
+		g_server.position[0] = list[0].x;
+		g_server.position[1] = list[0].y;
+	}
+	g_server.level = 40;
+	run(300);
+	Check(list.size() == 1 && g_server.lifeSets == 0, "a dust devil does not drain a player who has gone into Lut Gholein, even on its spot");
+	g_server.level = 41;
+
+	// what this client cannot show does not stand up to drain unseen
+	g_devilsShowable = false;
+	++g_devilRequests;
+	g_devilForce = 1;
+	run(30);
+	Check(asked().empty() && g_devilCount == 0, "none stands up where this client could not show it (no weather object)");
+	g_devilsShowable = true;
+
+	// a TCP/IP host: the local player (known from the client's events) need not be first in the list
+	g_server.second  = true;
+	g_clientPlayerId = 1;
+	++g_devilRequests;
+	run(1);
+	asked();
+	Check(g_localPlayerId.load() == 1 && g_devilCount == 1 && g_devils[0].playerId == 1, "with two players, the dust devils are made for the local one, not the first in the game's list");
+	g_clientPlayerId = 0xffffffffu;
+	run(1);
+	Check(g_localPlayerId.load() == 2, "...(the game's first player when the client has not said who it is)");
+	run(300);
+	asked();
+	g_server.second = false;
+
 	// a new game: the old one's are gone with it
 	g_server.level = 41;
 	++g_devilRequests;
@@ -2516,6 +2703,137 @@ void TestServerDevils() {
 	frame = 10;
 	run(1);
 	Check(g_devilCount == 0, "the dust devils of the last game do not carry on in a new one");
+
+	g_config = Config {};
+	g_base   = savedBase;
+	g_game   = nullptr;
+	g_server.shots.clear();
+	VirtualFree(image, 0, MEM_RELEASE);
+}
+
+// The dust devils as the game's own Tornado (the mod's hndevil rows): the game moves them, the
+// drain goes where the game has them.
+void TestServerDevilMissiles() {
+	printf("-- server tick: dust devils as the game's Tornado\n");
+	uint8_t* image = ServerImage();
+	if (image == nullptr) {
+		Check(false, "memory for the stand-in game");
+		return;
+	}
+	const uintptr_t savedBase = g_base;
+	g_base                    = reinterpret_cast<uintptr_t>(image);
+	KnownPlaces(g_base);
+	g_server                  = ServerFakes {};
+	g_config                  = Config {};
+	char table[] = "#mod\talwaysNight=1\tskyFlash=1\tsandstorm=1\r\n2\t\t\t1\t0\t0\r\n40\t\t\t0\t1\t3\r\n41\t\t\t3\t0\t0\r\n";
+	ParseLevels(table);
+	for (ClassList& classes : g_classes) {
+		classes.count = 0;
+	}
+	// the data has rows for Vel 0, 1 and 2 only
+	g_devilRow[3][0] = 500;
+	g_devilRow[3][1] = 501;
+	g_devilRow[3][2] = 502;
+	g_devilSkill[3]  = 245;
+	Check(g_config.devil.missile == 1, "as shipped, dust devils are the game's Tornado");
+	g_config.devil.countMin = g_config.devil.countMax = 4;
+	static uint8_t game[0x200];
+	memset(game, 0, sizeof(game));
+	game[0x106]    = 3;
+	uint32_t frame = 100;
+	const auto run = [&](int frames) {
+		for (int i = 0; i < frames; ++i) {
+			memcpy(game + 0x170, &frame, 4);
+			ServerTick(game);
+			++frame;
+		}
+	};
+	const auto effects = [] {
+		int count = 0;
+		for (Impact& impact : g_impacts) {
+			if (impact.state.load() == kImpactAsked) {
+				count += impact.list == kDevilEffects ? 1 : 0;
+				impact.state = kImpactFree;
+				--g_impactsBusy;
+			}
+		}
+		return count;
+	};
+	g_game = nullptr;
+	run(1);
+	effects();
+
+	g_server.level = 41;
+	++g_devilRequests;
+	run(1);
+	bool right = g_server.shots.size() == 4 && g_server.sent == 4;
+	for (const ServerShot& shot : g_server.shots) {
+		const double dx = shot.x - 5000, dy = shot.y - 5000, away = std::sqrt(dx * dx + dy * dy);
+		const double tx = shot.tx - shot.x, ty = shot.ty - shot.y, ahead = std::sqrt(tx * tx + ty * ty);
+		right = right && shot.row == 501 && shot.skill == 245 && shot.flags == (0x1 | 0x20 | 0x8000) && shot.range == 150 && away > 4.1 && away < 18.5 && ahead > 88.0 && ahead < 92.0
+			&& std::abs(tx) < 100 && std::abs(ty) < 100;
+	}
+	Check(right, "four Tornados: drift 15 picks the Vel 1 row, each 6-18 tiles away, headed 90 places off (within the game's 100), lasting six seconds, sent to the player");
+	Check(effects() == 0 && g_devilCount == 4 && g_devils[0].missileId == 99 && g_devils[0].driftX == 0.0f, "...and the plugin puts up no effect of its own: the game moves them");
+	run(200);
+	g_server.shots.clear();
+
+	// the drain follows the missile, wherever the game has it
+	g_config.devil.countMin = g_config.devil.countMax = 1;
+	g_server.missilePos[0] = 7000; // far off
+	g_server.missilePos[1] = 7000;
+	++g_devilRequests;
+	run(30);
+	Check(g_server.lifeSets == 0 && g_devilCount == 1, "a Tornado that is far off drains nothing");
+	g_server.missilePos[0] = 5002; // the game has carried it onto the player
+	g_server.missilePos[1] = 4999;
+	run(25);
+	Check(g_server.lifeSets == 1 && g_server.life == 95 * 256, "...and once the game has it on the player, they are drained 5%");
+	g_server.level = 40;
+	run(25);
+	Check(g_server.lifeSets == 1, "...but never in town");
+	g_server.level        = 41;
+	g_server.missileAlive = false; // the game has done with it
+	run(25);
+	Check(g_server.lifeSets == 1 && g_devilCount == 0, "a Tornado the game has removed is forgotten: no drain from one that is not there");
+	g_server.missileAlive = true;
+
+	// the speed picks the row nearest it that the data has
+	const auto rowFor = [&](int speed) {
+		g_config.devil.speed = speed;
+		g_server.shots.clear();
+		++g_devilRequests;
+		run(1);
+		const int row = g_server.shots.size() == 1 ? g_server.shots[0].row : -1;
+		run(200);
+		return row;
+	};
+	Check(rowFor(0) == 500 && rowFor(5) == 500 && rowFor(30) == 502 && rowFor(100) == 502, "speed 0 and 5 stand still (Vel 0); 30 (Vel 3, not in this data) and 100 take the nearest row the data has (Vel 2)");
+	g_config.devil.speed = 15;
+
+	// no missile: none stands up there
+	g_server.missileFails = true;
+	g_server.shots.clear();
+	++g_devilRequests;
+	run(1);
+	Check(g_server.shots.size() == 1 && g_devilCount == 0 && effects() == 0, "where the game makes no Tornado, none stands up (and nothing drains)");
+	g_server.missileFails = false;
+
+	// off, or no rows: the plugin's own effect, as before
+	g_config.devil.missile = 0;
+	g_server.shots.clear();
+	++g_devilRequests;
+	run(1);
+	Check(g_server.shots.empty() && effects() == 1 && g_devilCount == 1 && g_devils[0].missileId == 0, "devil_missile off: the plugin's whirlwind instead");
+	run(200);
+	g_config.devil.missile = 1;
+	for (int& row : g_devilRow[3]) {
+		row = -1;
+	}
+	++g_devilRequests;
+	run(1);
+	Check(g_server.shots.empty() && effects() == 1 && g_devilCount == 1, "no Tornado rows in the data (the mod not installed): the plugin's whirlwind");
+	run(200);
 
 	g_config = Config {};
 	g_base   = savedBase;
@@ -2882,6 +3200,290 @@ void TestLogThread() {
 	g_logged.clear();
 }
 
+// ---- 1.6.1: settings, paths, the game's volume, the sky's renderer ----
+void TestFixes161() {
+	printf("-- 1.6.1 fixes\n");
+	// every storm's pairs are put in order, the monsoon's, the rain's and the jungle calls' too
+	g_config                   = Config {};
+	g_config.monsoon.calmMin   = 500;
+	g_config.monsoon.calmMax   = 100;
+	g_config.rainstorm.lengthMin = 900;
+	g_config.rainstorm.lengthMax = 50;
+	g_config.jungleMinInterval = 30;
+	g_config.jungleMaxInterval = 8;
+	g_config.gustMinInterval   = 40;
+	g_config.gustMaxInterval   = 10;
+	NormalizeConfig();
+	Check(g_config.monsoon.calmMax == 500 && g_config.rainstorm.lengthMax == 900 && g_config.jungleMaxInterval == 30 && g_config.gustMaxInterval == 40,
+		"a longest set below its shortest is raised to it for every storm (monsoon, Act 1 rain, jungle calls, gusts)");
+	bool every = true;
+	for (const StormKind& storm : g_storms) {
+		every = every && storm.config->calmMax >= storm.config->calmMin && storm.config->lengthMax >= storm.config->lengthMin;
+	}
+	Check(every, "...taken from the storm table, so no kind is left out");
+	g_config = Config {};
+
+	// a value written as text reads like the bare one
+	ApplyConfigValue("sandstorm", "devil_damage", "\"9\"");
+	ApplyConfigValue("plugin", "enabled", "'false'");
+	Check(g_config.devil.damage == 9 && g_config.pluginEnabled == 0, "quoted values in the toml (\"9\", 'false') read as 9 and false");
+	g_config = Config {};
+
+	// settings changed together are written together, the last value of each
+	g_pendingCount = 0;
+	SaveConfigValue("sandstorm", "layer1", "3");
+	SaveConfigValue("sandstorm", "layer2", "4");
+	SaveConfigValue("sandstorm", "layer1", "7");
+	Check(g_pendingCount == 2 && strcmp(g_pending[0].value, "7") == 0 && g_pendingAny.load(), "settings changed in a row wait to be written together, each with its last value");
+	FlushConfigWhenDue(g_pendingAt + 100);
+	Check(g_pendingCount == 2, "...not while they are still being changed");
+	FlushConfig(); // (no loader here: nothing is written, the list is emptied)
+	Check(g_pendingCount == 0 && !g_pendingAny.load(), "...and then all at once");
+
+	// a partial fx command leaves the other layers alone
+	{
+		const int saved[kMaxLayers] = { g_config.ash.layer[0], g_config.ash.layer[1], g_config.ash.layer[2], g_config.ash.layer[3], g_config.ash.layer[4], g_config.ash.layer[5] };
+		const D2RL::PluginContext* savedCtx = g_ctx;
+		static D2RL::PluginContext quiet {}; // no api: console messages go nowhere
+		g_ctx = &quiet;
+		ConsoleStormFx(kStormAsh, " 2");
+		g_ctx = savedCtx;
+		Check(g_config.ash.layer[0] == 2 && g_config.ash.layer[1] == saved[1] && g_config.ash.layer[3] == saved[3], "horror ashfx 2: the first layer is set, the others stay as they were");
+		g_config       = Config {};
+		g_pendingCount = 0;
+		g_pendingAny   = false;
+	}
+
+	// the mod's level table: through the mod folder D2RLoader names, then from the DLL's place
+	{
+		const D2RL::PluginContext* savedCtx = g_ctx;
+		static D2RL::PluginContext context {};
+		context.modDirectory = L"C:\\Games\\D2R\\mods\\D2RMM";
+		context.activeMod    = "D2RMM";
+		g_ctx                = &context;
+		static wchar_t places[3][1400];
+		const int      count = LevelTablePlaces(places, 3);
+		g_ctx                = savedCtx;
+		Check(count >= 1 && wcscmp(places[0], L"C:\\Games\\D2R\\mods\\D2RMM\\D2RMM.mpq\\data\\global\\excel\\d2rloader\\horror-night\\levels.tsv") == 0,
+			"the level table is looked for in the mod folder D2RLoader names first (a plugin in the global folder finds it too)");
+		bool unique = true;
+		for (int i = 0; i < count; ++i) {
+			for (int j = i + 1; j < count; ++j) {
+				unique = unique && _wcsicmp(places[i], places[j]) != 0;
+			}
+		}
+		Check(unique, "...each place once");
+	}
+
+	// the game's volume: master x ambient of the active preset
+	{
+		char json[] = "{\n    \"Master Volume\": 80,\n    \"Music Volume\": 60,\n    \"Advanced Audio Preset\": 1,\n"
+					  "    \"Audio AdvancedAmbient Preset 0\": 100,\n    \"Audio AdvancedAmbient Preset 1\": 50,\n    \"Audio AdvancedAmbient Preset 1 Previous Value\": 10\n}";
+		Check(Near(ParseGameVolume(json), 0.4f), "Settings.json: master 80 x ambient 50 (preset 1) = 40%");
+		char withSfx[] = "{ \"Master Volume\": 50, \"Advanced Audio Preset\": 0, \"Audio AdvancedSFX Preset 0\": 50, \"Audio AdvancedAmbient Preset 0\": 100 }";
+		Check(Near(ParseGameVolume(withSfx), 0.25f), "...the SFX slider counts too (the ambient channel is under it)");
+		char noPreset[] = "{ \"Master Volume\": 100, \"Audio AdvancedAmbient Preset 0\": 25 }";
+		Check(Near(ParseGameVolume(noPreset), 0.25f), "...preset 0 when none is named");
+		char other[] = "{ \"Gamma\": 155 }";
+		Check(ParseGameVolume(other) < 0.0f, "...no master volume in it: not used (full volume stays)");
+		int16_t block[4] = { 1000, -1000, 32767, 0 };
+		ApplyGameVolume(block, 4, 0.5f);
+		Check(block[0] == 500 && block[1] == -500 && block[2] == 16383, "the mixed sound is scaled by it");
+
+		// under a mod the game keeps its own Settings.json: that one first
+		static wchar_t places[2][MAX_PATH + 128];
+		const int      count = GameSettingsPlaces(L"C:\\Users\\me\\Saved Games", "D2RMM", places, 2);
+		Check(count == 2 && wcscmp(places[0], L"C:\\Users\\me\\Saved Games\\Diablo II Resurrected\\mods\\D2RMM\\Settings.json") == 0 &&
+				  wcscmp(places[1], L"C:\\Users\\me\\Saved Games\\Diablo II Resurrected\\Settings.json") == 0,
+			"Settings.json: the mod's own copy (mods\\<mod>) first, then the plain one");
+		Check(GameSettingsPlaces(L"C:\\Saved", nullptr, places, 2) == 1, "...no mod: only the plain one");
+	}
+
+	// the game's sliders, live: its sound channel array (name, length, ..., +0x94 the slider)
+	{
+		struct Channel {
+			const char* name;
+			uint64_t    length;
+			uint8_t     pad[kChannelSlider - 16];
+			float       slider;
+			uint8_t     rest[kChannelStride - kChannelSlider - 4];
+		};
+		static_assert(sizeof(Channel) == kChannelStride, "a channel entry is 0x98 bytes");
+		static Channel channels[6];
+		const char*    names[6] = { "master", "music", "sfx", "sfx/eax", "sfx/ambient", "sfx/ambient/rain_hd" };
+		const float    sliders[6] = { 0.8f, 0.1f, 1.0f, 1.0f, 0.5f, 0.2f };
+		for (int i = 0; i < 6; ++i) {
+			channels[i] = Channel {};
+			channels[i].name   = names[i];
+			channels[i].length = strlen(names[i]);
+			channels[i].slider = sliders[i];
+		}
+		uint64_t table[2] = { reinterpret_cast<uint64_t>(channels), 6 };
+		float    volume   = 0.0f;
+		Check(ReadChannelVolume(reinterpret_cast<uintptr_t>(table), &volume) && Near(volume, 0.4f),
+			"the game's sliders: master 80% x sfx x sfx/eax x ambient 50% = 40% (music and the rain channel do not count)");
+		channels[2].slider = 0.5f;
+		Check(ReadChannelVolume(reinterpret_cast<uintptr_t>(table), &volume) && Near(volume, 0.2f), "...a slider moved: read again, it follows");
+		channels[0].slider = 7.0f;
+		Check(!ReadChannelVolume(reinterpret_cast<uintptr_t>(table), &volume), "...not a volume where the slider should be: not used");
+		channels[0].slider = 0.8f;
+		channels[0].name   = "mastr";
+		channels[0].length = 5;
+		Check(!ReadChannelVolume(reinterpret_cast<uintptr_t>(table), &volume), "...no master channel: not used");
+		uint64_t empty[2] = { 0, 0 };
+		Check(!ReadChannelVolume(reinterpret_cast<uintptr_t>(empty), &volume) && !ReadChannelVolume(0, &volume), "...no array yet: not used");
+		uint64_t huge[2] = { reinterpret_cast<uint64_t>(channels), 100000 };
+		Check(!ReadChannelVolume(reinterpret_cast<uintptr_t>(huge), &volume), "...a count no game has: not used");
+	}
+
+	// the sky is written only while the game still points at the renderer that was checked
+	{
+		auto* image = static_cast<uint8_t*>(VirtualAlloc(nullptr, kRendererPointer + 64, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+		auto* one   = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x12000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+		auto* two   = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x12000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+		const uintptr_t savedBase = g_base;
+		g_base                    = reinterpret_cast<uintptr_t>(image);
+		KnownPlaces(g_base);
+		memcpy(image + kRendererPointer, &one, sizeof(one));
+		g_skyRenderer = 0;
+		g_skyLastStage = -1;
+		SkyWrite(5, 0.0f, 1);
+		const bool first = one[kOverrideOffset] == 1 && *reinterpret_cast<int32_t*>(one + kStageOffset) == 5;
+		memcpy(image + kRendererPointer, &two, sizeof(two)); // the game made a new renderer
+		*reinterpret_cast<int32_t*>(one + kStageOffset) = 2;
+		SkyWrite(1, 0.5f, 1);
+		Check(first && *reinterpret_cast<int32_t*>(one + kStageOffset) == 2, "a renderer the game no longer uses is not written to");
+		SkyWrite(1, 0.5f, 1);
+		Check(*reinterpret_cast<int32_t*>(two + kStageOffset) == 1, "...the new one is, on the next write");
+		g_skyRenderer = 0;
+		g_base        = savedBase;
+		VirtualFree(image, 0, MEM_RELEASE);
+		VirtualFree(one, 0, MEM_RELEASE);
+		VirtualFree(two, 0, MEM_RELEASE);
+	}
+}
+
+// ---- 1.6.1, from the first test in game: Ctrl+H takes down what it left up, a finer reach ----
+void TestFollowUps161() {
+	printf("-- 1.6.1 follow-ups\n");
+	uint8_t* image = ServerImage();
+	if (image == nullptr) {
+		Check(false, "memory for the stand-in game");
+		return;
+	}
+	const uintptr_t savedBase = g_base;
+	g_base                    = reinterpret_cast<uintptr_t>(image);
+	KnownPlaces(g_base);
+	g_server = ServerFakes {};
+	g_config = Config {};
+	char table[] = "#mod\talwaysNight=1\tskyFlash=1\tsandstorm=1\r\n2\t\t\t1\t0\t0\r\n40\t\t\t0\t1\t3\r\n41\t\t\t3\t0\t0\r\n";
+	ParseLevels(table);
+	for (ClassList& classes : g_classes) {
+		classes.count = 0;
+	}
+	g_devilRow[3][1] = 501;
+	g_devilSkill[3]  = 245;
+	g_config.devil.countMin = g_config.devil.countMax = 1;
+	static uint8_t game[0x200];
+	memset(game, 0, sizeof(game));
+	game[0x106]    = 3;
+	uint32_t frame = 100;
+	const auto run = [&](int frames) {
+		for (int i = 0; i < frames; ++i) {
+			memcpy(game + 0x170, &frame, 4);
+			ServerTick(game);
+			++frame;
+		}
+	};
+	g_game = nullptr;
+	run(1);
+	g_server.level = 41;
+
+	// the reach, to a tenth of a tile: 3.7 as shipped
+	Check(g_config.devil.reach == 37, "a dust devil drains within 3.7 tiles of its middle, as shipped");
+	g_server.missilePos[0] = 5004; // 4 tiles off: drained before, not now
+	g_server.missilePos[1] = 5000;
+	++g_devilRequests;
+	run(30);
+	Check(g_devilCount == 1 && g_server.lifeSets == 0, "...one 4 tiles off does not drain");
+	g_server.missilePos[0] = 5003; // 3.6 tiles off
+	g_server.missilePos[1] = 5002;
+	run(25);
+	Check(g_server.lifeSets == 1, "...one 3.6 tiles off does");
+	// the player steps into town beside it: no drain, and that is counted for the log
+	g_server.level = 40;
+	run(25);
+	Check(g_server.lifeSets == 1 && g_devilGroupSpared >= 1, "in town beside it: no drain, counted as spared (the log line of its group says so)");
+	g_server.level = 41;
+
+	// Ctrl+H: the game's Tornado is taken out of the game, its room told (so the client's copy goes too)
+	g_config.pluginEnabled = 0;
+	run(1);
+	Check(g_server.removed == 1 && g_server.forgotten == 1 && g_server.forgotType == 3 && g_server.forgotId == 99 && !g_server.missileAlive && g_devilCount == 0,
+		"switched off: its Tornado devil is removed the way the game removes a missile before its time (room told, unit freed)");
+	run(20);
+	Check(g_server.removed == 1, "...once: nothing more is removed while it stays off");
+	// and nothing new shows on the client side
+	const int busy = g_impactsBusy.load();
+	const int32_t at[2] = { 5000, 5000 };
+	ScheduleIceImpact(at, at, 100, 1);
+	Check(g_impactsBusy.load() == busy, "switched off: no impact or marker is asked for");
+	g_config.pluginEnabled = 1;
+	run(1);
+
+	// a volley's missiles are taken out too, but one whose time is long up is left alone
+	g_server.missileAlive = true;
+	g_server.removed = g_server.forgotten = 0;
+	++g_devilRequests;
+	run(1);
+	run(400); // its six seconds and more
+	g_config.pluginEnabled = 0;
+	run(1);
+	Check(g_server.removed == 0, "a missile whose time is up is not looked for (its id may be another's by now)");
+	g_config.pluginEnabled = 1;
+	g_server.missileAlive  = true;
+	run(1);
+	g_config.meteor.on = 1;
+	StrikeNear(game, static_cast<Unit*>(static_cast<void*>(g_server.player)), 743, 56, 3, 9);
+	g_config.pluginEnabled = 0;
+	run(1);
+	Check(g_server.removed == 1 && !g_server.missileAlive, "a falling meteor is taken out at once (ending it by its time would play its explosion)");
+	g_config = Config {};
+	g_base   = savedBase;
+	VirtualFree(image, 0, MEM_RELEASE);
+
+	// the reach in the file and the menu: tenths, and an older file's whole number
+	ApplyConfigValue("sandstorm", "devil_reach", "3.2");
+	Check(g_config.devil.reach == 32, "devil_reach = 3.2 reads as 3.2 tiles");
+	ApplyConfigValue("sandstorm", "devil_reach", "4");
+	Check(g_config.devil.reach == 40, "...and an older file's devil_reach = 4 as 4 tiles");
+	char text[32];
+	const Setting* reach = FindSetting("sandstorm", 9, "devil_reach");
+	SettingText(*reach, text, sizeof(text));
+	Check(strcmp(text, "4.0") == 0, "...written back as 4.0");
+	char error[64];
+	Check(MenuSet("sandstorm_devil_reach", "2.5", error, sizeof(error)) && g_config.devil.reach == 25, "the menu sets it to a tenth (2.5)");
+	g_config.advancedMenu = 1;
+	BuildMenuText();
+	const char* entry = strstr(g_menuText, "key = \"sandstorm_devil_reach\"");
+	Check(entry != nullptr && strncmp(strstr(entry, "type = "), "type = \"float\"", 14) == 0 && strstr(entry, "decimals = 1") != nullptr && strstr(entry, "min = 1.0") != nullptr,
+		"...where it is a number with one decimal, 1.0 to 20.0");
+	g_config       = Config {};
+	g_pendingCount = 0;
+	g_pendingAny   = false;
+
+	// which field effects fade out when they go, and which are cut off at once
+	bool lavaCut = false, othersFade = true;
+	for (int i = 1; i < kAshEffectCount; ++i) {
+		if (strstr(kAshEffects[i].path, "lavaglow") != nullptr) {
+			lavaCut = !FadesOut(kAshEffects[i]);
+		} else {
+			othersFade = othersFade && FadesOut(kAshEffects[i]);
+		}
+	}
+	Check(lavaCut && othersFade, "field effects fade out when a storm ends, but the lava glow is cut off (the game would force-stop its long glow after 25 s)");
+}
+
 int main(int argc, char** argv) {
 	setvbuf(stdout, nullptr, _IONBF, 0);
 	SeedRandom(12345);
@@ -2901,12 +3503,15 @@ int main(int argc, char** argv) {
 	TestServerMeteors();
 	TestMeteorClock();
 	TestServerDevils();
+	TestServerDevilMissiles();
 	TestDevilClock();
 	TestServerIce();
 	TestIceClock();
 	TestHauntingLength();
 	TestEventYield();
 	TestLogThread();
+	TestFixes161();
+	TestFollowUps161();
 	printf("%s\n", g_failures == 0 ? "all checks passed" : "SOME CHECKS FAILED");
 	return g_failures == 0 ? 0 : 1;
 }

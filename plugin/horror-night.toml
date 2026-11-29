@@ -73,7 +73,7 @@ effect1 = true  # the rain falling on you
 effect2 = true  # fog in the tree tops
 effect3 = true  # wind
 # How far out the blowing field reaches, 0-5. Lower this first if the area runs slowly.
-field_radius = 5
+field_radius = 3
 # Loudness, 0-300 (0 = none).
 wind_volume = 40
 
@@ -94,7 +94,7 @@ effect1 = true  # thin sand
 effect2 = true  # huge clouds of sand
 effect3 = true  # haze
 # How far out the blowing field reaches, 0-5. Lower this first if the area runs slowly.
-field_radius = 5
+field_radius = 3
 # Loudness, 0-300 (0 = none).
 wind_volume = 70
 # Dust devils: during a storm a few whirlwinds (devil_min to devil_max of them) stand up around
@@ -128,7 +128,7 @@ effect4 = true  # blowing leaves
 effect5 = true  # more flat fog
 effect6 = true  # wide blowing leaves
 # How far out the blowing field reaches, 0-5. Lower this first if the area runs slowly.
-field_radius = 5
+field_radius = 3
 # Loudness, 0-300 (0 = none).
 wind_volume = 80
 # The lightning lights up the sky during a monsoon too.
@@ -156,7 +156,7 @@ effect3 = true  # haze
 effect4 = true  # lava glow
 effect5 = true  # smoke columns
 # How far out the blowing field reaches, 0-5. Lower this first if the area runs slowly.
-field_radius = 5
+field_radius = 3
 # Loudness, 0-300 (0 = none).
 wind_volume = 190
 # The fire under the wind, and the steam vents and rockfalls now and then.
@@ -191,7 +191,7 @@ effect4 = true  # ground haze
 effect5 = true  # the ice caves' fog
 effect6 = true  # small drifting snow
 # How far out the blowing field reaches, 0-5. Lower this first if the area runs slowly.
-field_radius = 5
+field_radius = 3
 # Loudness, 0-300 (0 = none).
 wind_volume = 120
 # The mountain wind under the gusts, and the hard gusts now and then.

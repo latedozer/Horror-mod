@@ -1,8 +1,8 @@
 {
   "name": "A Darker Atmosphere",
-  "description": "Always night, a much darker world where your light radius matters, permanent rain and snow, and (with A Darker Atmosphere's plugin) phantom monsters, lightning and thunder, sandstorms in the Act 2 desert, ash storms with meteors in Act 4, and blizzards with falling ice in Act 5.",
+  "description": "Always night, a much darker world where your light radius matters, and (with A Darker Atmosphere's plugin) the game's own rain and snow, lightning and thunder, wind-blown rain in Act 1, sandstorms with dust devils in Act 2, monsoons in Act 3, ash storms with meteors in Act 4, blizzards with falling ice in Act 5, and phantom monsters.",
   "author": "Latedozer",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "config": [
     {
       "id": "darknessEnabled",
@@ -359,8 +359,8 @@
       "id": "phantoms",
       "type": "section",
       "name": "Phantom monsters (needs A Darker Atmosphere's plugin)",
-      "description": "Adds the false-monster rows that the d2rl-horror-night plugin spawns: unkillable, they drain life without killing, and vanish after a random time. Timing and strength are set in the plugin's horror-night.toml.",
-      "defaultValue": true,
+      "description": "Adds the false-monster rows that the d2rl-horror-night plugin spawns: unkillable, they drain life without killing, and vanish after a random time. Off as shipped, like the plugin's phantoms: to have them, turn this on and set enabled = true under [phantoms] in the plugin's horror-night.toml (or in its in-game settings menu). Timing and strength are set there too.",
+      "defaultValue": false,
       "defaultExpanded": false,
       "children": [
         {

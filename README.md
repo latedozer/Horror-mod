@@ -35,8 +35,9 @@ sandstorms, ash storms, blizzards and the whispers need the plugin as well.
   once stacks it for a thicker storm.
 - Dust devils in the sandstorm: every so often a hard gust brings four to eight whirlwinds up
   around you, and each wanders off slowly on a path of its own. Keep out of them: being inside one
-  drains 5% of your maximum life a second (it never kills). They stand for six seconds. How often,
-  how many, how hard, how fast and which of the game's whirlwinds are settings.
+  drains 5% of your maximum life a second (it never kills). They stand for six seconds. They are
+  the game's own Tornado (added by the D2RMM mod's sandstorm option), so the game draws, moves
+  and sounds them. How often, how many, how hard and how fast are settings.
 - An ash storm in Act 4: grey smoke lit red-orange from below closes in around you, ash, embers,
   fog, haze, lava glow and columns of smoke blow past, and under a deep roar of wind you hear fire
   burning, with a vent of steam or a rockfall now and then. It blows in the Outer Steppes, the
@@ -77,8 +78,9 @@ sandstorms, ash storms, blizzards and the whispers need the plugin as well.
   often in Act 3's outdoor areas. They are the game's own harmless critters; the mod raises their
   chance and lists them again in the level's free critter slots, the way the game itself fills
   Kurast's sewers with rats. "Snakes in Act 3" in D2RMM's settings: as in the game, more, or many.
-- Storms show in terror zones too: while lightning flashes or a sandstorm, ash storm or blizzard blows, the
-  zone's own lighting gives way to it as much as the storm shows, and comes back as it passes.
+- Storms show in terror zones too: while lightning flashes or a storm blows (Act 1's rain, a sandstorm,
+  a monsoon, an ash storm or a blizzard), the zone's own lighting gives way to it as much as the storm
+  shows, and comes back as it passes.
 
 **Phantoms** (plugin; off as shipped, switch them on with `enabled` under `[phantoms]`)
 - False monsters appear near you: a twin of a melee monster that belongs to the area you are in.
@@ -95,11 +97,13 @@ sandstorms, ash storms, blizzards and the whispers need the plugin as well.
 
 ## Install (players)
 
-1. Install [D2RLoader](https://github.com/D2RLoader/PluginSDK) and D2RMM.
+1. Install [D2RLoader](https://github.com/D2RLoader/PluginSDK) (a version with plugin ABI 4, as
+   D2RLoader 1.3.1 has) and D2RMM.
 2. Copy `d2rmm-mod/HorrorNight` into D2RMM's `mods` folder, enable it, and click **Install**.
 3. Download `d2rl-horror-night.dll` from the
    [latest release](https://github.com/latedozer/Horror-mod/releases/latest) (or build it, below) and put it in
-   `<game>/mods/<your D2RMM mod name>/d2rloader/plugins/`.
+   `<game>/mods/<your D2RMM mod name>/d2rloader/plugins/` (or in D2RLoader's own `<game>/d2rloader/plugins/`;
+   the plugin finds the mod's files through D2RLoader either way).
 4. Start the game twice the first time (D2RLoader builds its table cache on the first start).
 
 Settings:
@@ -123,7 +127,7 @@ Settings:
 Console (Ctrl + `): `horror status`, `horror spawn`, `horror strike`, `horror haunt`, `horror sand`
 (starts or stops a sandstorm when they are set to come and go), `horror fx` (lists the sand effects by
 number; `horror fx 6 5 3` sets the storm's three effects while you watch) and `horror field 2 20 24 50`
-(how many patches out from you, the sub-tiles between them, how many are created a second, and how
+(how many patches out from you, the tiles between them, how many are created a second, and how
 far the field leans ahead of you when you move, in percent). Both are saved. The ash storm has the
 same three as `horror ash`, `horror ashfx` (up to six numbers, 0 for none: `horror ashfx 6 9 11 17 14`)
 and `horror ashfield`; `horror meteor` drops a volley where you stand. Act 1's wind-blown rain has `horror rainstorm`, `horror stormfx` (`horror stormfx 1 29 24`) and
@@ -146,10 +150,19 @@ and re-install;
 otherwise those areas' unused daylight profile shows at daytime, as a blinding flash or a standing
 storm.
 
+### Sound volume
+
+The plugin plays its thunder, wind, rain and whispers itself, at its own volume settings times the
+game's: Master x SFX x Ambient, the same sliders the game's own ambient sounds go through. They are
+read from the game while it runs (about once a second), so moving a slider in Options changes the
+plugin's sounds too. On a game build where that cannot be found, the plugin falls back to the
+game's `Settings.json` (the mod's own copy under `Saved Games\Diablo II Resurrected\mods\<mod>`
+first), which the game writes only now and then; without either it plays at full volume.
+
 ### If the ash storm is heavy on your machine, or hard to hear
 
-- As shipped the ash storm's field is five effects on an 11 by 11 grid each, 605 patches of
-  particles around you, and a volley is 50 meteors. If Act 4 runs slowly, lower **Blowing ash: how
+- As shipped the ash storm's field is five effects in a diamond 7 cells across, 37 patches of
+  each, 185 patches of particles around you, and a volley is 50 meteors. If Act 4 runs slowly, lower **Blowing ash: how
   far out** first (each step down removes a ring of patches from every effect), then switch some
   of its effects off, then lower the meteors in a volley.
 - The ash storm's wind is all bass: only what the wind has below 100 Hz is played, at 190% to make
@@ -159,10 +172,14 @@ storm.
 
 ### If the blizzard is heavy on your machine
 
-- As shipped the blizzard's field is five blowing effects on an 11 by 11 grid each (the sixth, the
-  snow, only falls on you), 605 patches of particles around you. If Act 5 runs slowly, lower
+- As shipped the blizzard's field is five blowing effects in a diamond 7 cells across (the sixth,
+  the snow, only falls on you), 185 patches of particles around you. If Act 5 runs slowly, lower
   **Blowing snow: how far out** (`field_radius`) first, then switch some of its effects off. The
   same goes for the monsoon in Act 3 and the wind-blown rain in Act 1.
+- **Move patches along** (`field_move`): as you walk, a patch you leave behind is moved ahead.
+  Off, it fades out and a new one starts ahead. Fogs, hazes, glows and smoke that the game lays
+  down once and never let die away (most of the ash storm, the Kurast flat fog, the Act 5 hazes)
+  are always made anew, since a moved one stays empty.
 - Leaving out effect 1 (the snow) means no snow falls on you during a blizzard: the game's weather
   carries one effect at a time, and in a blizzard that is the blizzard's first layer.
 
@@ -187,7 +204,7 @@ SDK=../PluginSDK/include plugin/build.sh
 ## Tests
 
 ```sh
-SDK=../PluginSDK/include tests/run.sh [extracted game data folder]
+SDK=../PluginSDK/include [DUMPS="<1.3.1 dump>:<other dump>"] tests/run.sh [extracted game data folder]
 ```
 
 `tests/plugin_test.cpp` checks the parts of the plugin that do not need the game, against stand-ins
@@ -197,12 +214,13 @@ with mingw-w64 and run under Wine. `tests/mod.test.js` runs the D2RMM mod's scri
 yourself (the `data` folder with `global/excel` and `hd/env/vis`) and checks what it would install.
 `tests/game_code_test.cpp` checks that every game code pattern is found in memory dumps of the game
 (`plugin/tools/make_patterns.py` explains the dumps): at its known place, and by searching when all
-the code is moved; `make_patterns.py` itself checks every pattern against each dump it is given.
+the code is moved. It runs when `DUMPS` names the dumps (separated by `:`, the 1.3.1 one first) and is skipped
+otherwise; `make_patterns.py` itself checks every pattern against each dump it is given.
 
 ## Compatibility
 
 - The plugin finds the D2R engine code it calls and hooks by its bytes, not by the game build: each of
-  its 37 functions, code sites and globals has a pattern (`plugin/game_patterns.h`, made by
+  its 38 functions, code sites and globals has a pattern (`plugin/game_patterns.h`, made by
   `plugin/tools/make_patterns.py` from a dump of the game). At load each pattern is checked at its
   known place and, if the code moved, searched for in the game's code (well under a second). Call
   distances and data references are left out of the compare, so it survives D2RLoader moving its
@@ -210,10 +228,19 @@ the code is moved; `make_patterns.py` itself checks every pattern against each d
   equal. A pattern found nowhere or in more than one place switches the features that need it off,
   with a log line naming it. Written against D2R 3.4.95041 (image `0x6AB3782C`, D2RLoader 1.3.1).
   A game patch that changes the hooked code itself still needs the patterns updated.
+- Needs a D2RLoader with plugin ABI 4 (D2RLoader 1.3.1 and later; SDK 0.4.0).
 - Single player is what it was built and tested for. The plugin is marked as shared, so both TCP/IP
-  players need the same version.
+  players need the same version. In a TCP/IP game the host runs the storms' server events: dust
+  devils and aimed meteors and ice are made for the host (the player its own screen shows them to),
+  and lightning bolts fall on each player whose own area is storming.
 - Other plugins that hook the same functions (the game frame, monster target search, the lighting
-  blend) may conflict.
+  blend) may conflict. Plugins that drive the same lighting do: with Day Night Cycle or Rift
+  Atmospheres loaded, the plugin warns in its log and the console, as the two would fight over the
+  sky every frame.
+- Load order in D2RMM: put this mod after other mods that change the lighting (`hd/env/vis`), and
+  after mods that add, remove or reorder rows of `monstats.txt` or change `levels.txt` - it reads those
+  tables as they are when its turn comes, and a later mod that rewrites them can undo its storm looks
+  or leave its level table out of step.
 - Phantom and townsfolk rows are appended to `monstats.txt`; Diablo is recognised by his vanilla row
   number (243).
 - Where it rains, snows or storms comes from `levels.txt` and `lvltypes.txt` when the mod is installed,
@@ -231,8 +258,9 @@ the code is moved; `make_patterns.py` itself checks every pattern against each d
   around the player with the game's own "particle effect at a place" call from a job in its entity
   world (the way it places rain splashes). Where the player is comes from the game's weather effect,
   which it keeps on the player: while a storm blows that is the storm's first effect, created
-  by pointing the weather's snow effect name at it for that moment. Like the rest of the plugin this depends on the exact
-  game version, and is switched off with a log line when the code does not look as expected.
+  by pointing the weather's snow effect name at it for that moment. Like the rest of the plugin this
+  depends on the game's code and structures it was written against (found by their bytes, see
+  above), and is switched off with a log line when they do not look as expected.
 
 Engine addresses and structures were found with help from
 [d2rAI-toolkit](https://github.com/Nugwa628/d2rAI-toolkit)'s notes and by reading the game's code.
@@ -245,6 +273,8 @@ Engine addresses and structures were found with help from
 
 MIT (see `LICENSE`). This covers the code and data in this repository only.
 `plugin/third_party/` holds CascLib (MIT, see its `LICENSE`) and dr_flac (public domain / MIT-0).
+The DLL is built with them; `THIRD-PARTY-NOTICES.txt` has their licences (and those of the code
+CascLib carries) and goes into the plugin download together with `LICENSE`.
 
 ## Credits
 

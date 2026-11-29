@@ -2,10 +2,13 @@
 //   * phantoms: false monsters that cannot be killed, drain life without killing,
 //     and vanish after a random time (server side, one game-frame hook)
 //   * storm: lightning flash + thunder in rainy areas (client side, overlay + winmm)
-//   * sandstorm: the Act 2 desert's storm look fades in and out, with dust and wind
+//   * storms that come and go, each with its look, a blowing field of the game's own effects and
+//     its wind: wind-blown rain in Act 1, sandstorms with dust devils in Act 2, monsoons in Act 3,
+//     ash storms with meteors in Act 4, blizzards with falling ice in Act 5
 //
-// Engine addresses are for the D2R image with PE timestamp 0x6AB3782C only.
-// Every address is byte-checked before use; on a mismatch the phantoms switch off.
+// The game code, sites and globals the plugin uses are found by their bytes at load
+// (game_code.h, game_patterns.h), so other game builds work wherever that code is unchanged;
+// each feature stays off, and says so in the log, when something it needs is not found.
 
 #include <D2RLPlugin/api.h>
 #include <D2RLPlugin/data_tables.h>
@@ -17,6 +20,8 @@
 
 #include <windows.h>
 #include <mmsystem.h>
+#include <tlhelp32.h>
+#include <shlobj.h>
 
 #include <atomic>
 #include <cmath>
@@ -27,6 +32,8 @@
 #include <initializer_list>
 
 namespace {
+
+constexpr const char* kVersion = "1.6.1"; // the same as the D2RMM mod's mod.json
 
 // ---------------------------------------------------------------- basics
 
@@ -112,6 +119,38 @@ bool WriteWaitingLines() {
 	}
 }
 
+// A thread of the plugin's own holds a reference on this DLL while it runs, so the DLL stays
+// loaded until the thread is done even when unloading had to stop waiting for it (a disk or a
+// sound device that hangs). The thread ends by letting the reference go.
+struct HeldStart {
+	LPTHREAD_START_ROUTINE routine;
+	HMODULE                module;
+};
+DWORD WINAPI HeldThread(void* param) {
+	HeldStart start = *static_cast<HeldStart*>(param);
+	HeapFree(GetProcessHeap(), 0, param);
+	start.routine(nullptr);
+	FreeLibraryAndExitThread(start.module, 0);
+}
+HANDLE StartHeldThread(LPTHREAD_START_ROUTINE routine) {
+	HMODULE module = nullptr;
+	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&HeldThread), &module)) {
+		return CreateThread(nullptr, 0, routine, nullptr, 0, nullptr);
+	}
+	auto* start = static_cast<HeldStart*>(HeapAlloc(GetProcessHeap(), 0, sizeof(HeldStart)));
+	if (start == nullptr) {
+		FreeLibrary(module);
+		return nullptr;
+	}
+	*start        = HeldStart { routine, module };
+	HANDLE thread = CreateThread(nullptr, 0, HeldThread, start, 0, nullptr);
+	if (thread == nullptr) {
+		HeapFree(GetProcessHeap(), 0, start);
+		FreeLibrary(module);
+	}
+	return thread;
+}
+
 DWORD WINAPI LogThread(void*) {
 	for (;;) {
 		WaitForSingleObject(g_logEvent, INFINITE);
@@ -126,7 +165,7 @@ DWORD WINAPI LogThread(void*) {
 void StartLogThread() {
 	g_logStop   = false;
 	g_logEvent  = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-	g_logThread = g_logEvent != nullptr ? CreateThread(nullptr, 0, LogThread, nullptr, 0, nullptr) : nullptr;
+	g_logThread = g_logEvent != nullptr ? StartHeldThread(LogThread) : nullptr;
 	g_logAsync.store(g_logThread != nullptr, std::memory_order_release);
 }
 
@@ -149,6 +188,27 @@ void StopLogThread() {
 	if (g_logDropped.load() > 0) {
 		Log("log: %d lines were left out (more than %d were waiting at once)", g_logDropped.load(), kLogQueue);
 	}
+}
+
+// A count of lines for each kind of message (a missile row, a kind of hit...), so the first kind
+// seen does not use up what the later ones would say. The first 32 kinds are counted; true while
+// a kind has had fewer than "most" lines.
+bool LogAllowed(uintptr_t kind, int most) {
+	static uintptr_t kinds[32];
+	static int       counts[32];
+	static int       used = 0;
+	static SRWLOCK   lock = SRWLOCK_INIT;
+	AcquireSRWLockExclusive(&lock);
+	int slot = 0;
+	while (slot < used && kinds[slot] != kind) {
+		++slot;
+	}
+	if (slot == used && used < 32) {
+		kinds[used++] = kind;
+	}
+	const bool allowed = slot < used && counts[slot]++ < most;
+	ReleaseSRWLockExclusive(&lock);
+	return allowed;
 }
 
 // The server tick, the client (overlay) callback and the sound mixer run on different threads,
@@ -210,13 +270,14 @@ struct StormConfig {
 	int layer[kMaxLayers]; // the effects that make up the field: numbers into the kind's effect
 	                  // list, 0 = none. They come in one after another as a storm builds.
 	int fieldRadius;  // patches of each effect out from the one you stand in (5 = 11 x 11)
-	int fieldSpacing; // sub-tiles between patches
+	int fieldSpacing; // tiles between patches
 	int fieldRate;    // patches created per second while the field is being laid out
 	int fieldLead;    // how far the field leans ahead of a moving player, percent of its reach
 	int windVolume;
 	int indoorWind;   // muffled wind in its town and underground while a storm blows
 	int windLowPass;  // Hz: only the wind's tones below this are heard, 0 = all of it
 	int layerOn[kMaxLayers] = { 1, 1, 1, 1, 1, 1 }; // each of the effects above, switched on or off
+	int fieldMove = 1; // a patch left behind is moved ahead (1), or faded out and made anew ahead (0); lingering effects are always made anew
 };
 // The effect a storm's layer shows: the one configured for it, unless that layer is switched off.
 inline int LayerEffect(const StormConfig& config, int layer) {
@@ -259,10 +320,11 @@ struct DevilConfig {
 	int maxDistance;
 	int life;        // seconds one stands
 	int damage;      // percent of MAXIMUM life one drains each second you are in it (never kills)
-	int reach;       // how far from its middle it still drains, in tiles
+	int reach;       // how far from its middle it still drains, in TENTHS of a tile (37 = 3.7 tiles)
 	int whirlwind;   // what it is (a number into kDevilEffects)
 	int speed;       // how fast it drifts, in tenths of a tile a second (0: it stands where it formed)
 	int volume;      // the gust of wind heard as a group stands up
+	int missile;     // 1: the game's own Tornado (the mod's hndevil rows) when the data has it; 0: the plugin's effect
 };
 
 struct Config {
@@ -289,17 +351,17 @@ struct Config {
 
 	// the Act 2 sandstorm: on, calm 60-240 s, storms of 45-120 s, 8 s to roll in, full strength,
 	// never stopping, blowing sand on; thin sand, then huge clouds now and then, then steady haze
-	// (numbers into kSandEffects); an 11 x 11 field, 17 sub-tiles apart, 30 patches a second,
+	// (numbers into kSandEffects); an 11 x 11 field, 17 tiles apart, 30 patches a second,
 	// leaning half its reach ahead; wind at 70%, muffled in town and underground
-	StormConfig sand = { 1, 60, 240, 45, 120, 8, 100, 1, 100, { 6, 5, 3 }, 5, 17, 30, 50, 70, 1, 0 };
+	StormConfig sand = { 1, 60, 240, 45, 120, 8, 100, 1, 100, { 6, 5, 3 }, 3, 17, 30, 50, 70, 1, 0 };
 	// its dust devils: 4-8 together every 20-50 s, 6-18 tiles away; the Druid's Tornado for 6 s,
-	// drifting 1.5 tiles a second and draining 5% of maximum life a second within 4 tiles of it;
+	// drifting 1.5 tiles a second and draining 5% of maximum life a second within 3.7 tiles of it;
 	// a gust of wind as they stand up
-	DevilConfig devil = { 1, 20, 50, 4, 8, 6, 18, 6, 5, 4, 1, 15, 100 };
+	DevilConfig devil = { 1, 20, 50, 4, 8, 6, 18, 6, 5, 37, 1, 15, 100, 1 };
 	// the Act 4 ash storm: the same clock; wide ash and embers, fog, wide haze, lava glow and
 	// smoke columns (numbers into kAshEffects), one layer left empty; an 11 x 11 field, 20
-	// sub-tiles apart
-	StormConfig ash = { 1, 60, 240, 45, 120, 8, 100, 1, 100, { 6, 9, 11, 17, 14, 0 }, 5, 20, 30, 50, 190, 1, 100 };
+	// tiles apart
+	StormConfig ash = { 1, 60, 240, 45, 120, 8, 100, 1, 100, { 6, 9, 11, 17, 14, 0 }, 3, 17, 30, 50, 190, 1, 100 };
 	int fireVolume        = 70; // the fire under the storm: a low roar and crackling embers
 	int burstVolume       = 70; // now and then: steam, falling rock
 	int burstMinInterval  = 10; // seconds between them
@@ -311,16 +373,16 @@ struct Config {
 
 	// the Act 5 blizzard: the same clock; the snow on you, drifting snow along the ground, blowing
 	// fog, dense ground haze, the ice caves' fog and small drifting snow (numbers into
-	// kSnowEffects); an 11 x 11 field, 20 sub-tiles apart; the whole wind, whistle and all
-	StormConfig blizzard = { 1, 60, 240, 45, 120, 8, 100, 1, 100, { 1, 10, 5, 9, 17, 11 }, 5, 20, 30, 50, 120, 1, 0 };
+	// kSnowEffects); an 11 x 11 field, 20 tiles apart; the whole wind, whistle and all
+	StormConfig blizzard = { 1, 60, 240, 45, 120, 8, 100, 1, 100, { 1, 10, 5, 9, 17, 11 }, 3, 20, 30, 50, 120, 1, 0 };
 	// the rain of Act 1 (and wherever else it only rains): the rain on you, the jungle's tree-top fog
 	// and Act 5's huge wind, three layers of the six (numbers into kRainstormEffects); a quiet wind,
 	// and none of it underground. It has no look of its own: strength is not used.
-	StormConfig rainstorm = { 1, 60, 240, 45, 120, 8, 100, 1, 100, { 1, 29, 24, 0, 0, 0 }, 5, 20, 30, 50, 40, 0, 0 };
+	StormConfig rainstorm = { 1, 60, 240, 45, 120, 8, 100, 1, 100, { 1, 29, 24, 0, 0, 0 }, 3, 17, 30, 50, 40, 0, 0 };
 	// the Act 3 monsoon: the same clock; the rain on you, Kurast's flat fog (twice), ground debris and
 	// Act 1's blowing leaves, plain and wide (numbers into kMonsoonEffects); an 11 x 11 field, 17
-	// sub-tiles apart
-	StormConfig monsoon = { 1, 60, 240, 45, 120, 8, 100, 1, 100, { 1, 12, 7, 27, 12, 28 }, 5, 17, 30, 50, 80, 1, 0 };
+	// tiles apart
+	StormConfig monsoon = { 1, 60, 240, 45, 120, 8, 100, 1, 100, { 1, 12, 7, 27, 12, 28 }, 3, 17, 30, 50, 80, 1, 0 };
 	int monsoonFlash      = 1;  // the lightning lights up the sky during a monsoon too
 	int rainVolume        = 90; // the downpour and the jungle at night, under the wind
 	int jungleVolume      = 70; // now and then: something calls out in the jungle
@@ -367,7 +429,7 @@ int Clamp(int value, int low, int high) {
 
 // What a sandstorm can blow past you: the game's own particle effects, by number ("horror fx").
 // 0 means none. They are effects the game places around Lut Gholein. Each is a patch some
-// tens of sub-tiles across; a storm lays them out on a grid around you.
+// tens of tiles across; a storm lays them out on a grid around you.
 struct StormEffect {
 	const char* name;
 	const char* path;
@@ -603,6 +665,7 @@ struct Setting {
 	int         step;
 	const char* label; // nullptr = config file only
 	const char* note;  // no double quotes: the text goes into a quoted TOML string
+	bool        tenths = false; // kept in tenths (min, max and step too): 3.7 in the file and the menu is 37 here
 };
 
 // The fine-tuning settings: read from horror-night.toml when someone puts them there (the whole
@@ -611,12 +674,12 @@ struct Setting {
 const char* const kAdvancedKeys[] = {
 	"min_life", "max_life", "max_group", "min_distance", "max_distance",
 	"sky_flash_strength", "hits_min", "hits_max", "bolts_per_hit", "bolt_min_distance", "bolt_spread", "snow_areas", "screen_flash", "bolt_row",
-	"fade", "dust", "layer1", "layer2", "layer3", "layer4", "layer5", "layer6", "field_spacing", "field_rate", "field_lead", "wind_low_pass", "indoor_wind",
+	"fade", "dust", "layer1", "layer2", "layer3", "layer4", "layer5", "layer6", "field_spacing", "field_rate", "field_lead", "field_move", "wind_low_pass", "indoor_wind",
 	"burst_min_interval", "burst_max_interval", "gust_min_interval", "gust_max_interval", "jungle_min_interval", "jungle_max_interval",
 	"meteors_min", "meteors_max", "meteor_gap_min", "meteor_gap_max", "meteor_min_distance", "meteor_max_distance", "meteor_hit_chance",
 	"ice_min", "ice_max", "ice_gap_min", "ice_gap_max", "ice_min_distance", "ice_max_distance", "ice_hit_chance",
 	"ice_impact", "ice_impact_2", "ice_marker", "ice_marker_size", "ice_marker_lead", "ice_marker_repeat",
-	"devil_min_distance", "devil_max_distance", "devil_life", "devil_reach", "devil_whirlwind", "devil_speed", "devil_volume",
+	"devil_min_distance", "devil_max_distance", "devil_life", "devil_reach", "devil_whirlwind", "devil_speed", "devil_volume", "devil_missile",
 };
 bool IsAdvancedKey(const char* key) {
 	for (const char* advanced : kAdvancedKeys) {
@@ -701,9 +764,10 @@ const Setting kSettings[] = {
 	{ "rainstorm", "layer5", &g_config.rainstorm.layer[4], false, 0, kRainstormEffectCount - 1, 1, "Blowing leaves and mist: fifth effect", nullptr },
 	{ "rainstorm", "layer6", &g_config.rainstorm.layer[5], false, 0, kRainstormEffectCount - 1, 1, "Blowing leaves and mist: sixth effect", nullptr },
 	{ "rainstorm", "field_radius", &g_config.rainstorm.fieldRadius, false, 0, kMaxFieldRadius, 1, "Blowing leaves and mist: how far out (patches)", "Patches of each effect in every direction from where you stand. 1 is a 3 by 3 field, up to 5 (11 by 11). More costs frame rate." },
-	{ "rainstorm", "field_spacing", &g_config.rainstorm.fieldSpacing, false, 5, 60, 1, "Blowing leaves and mist: patch spacing (sub-tiles)", "Distance between patches. Smaller is denser, larger reaches further." },
+	{ "rainstorm", "field_spacing", &g_config.rainstorm.fieldSpacing, false, 5, 60, 1, "Blowing leaves and mist: patch spacing (tiles)", "Distance between patches. Smaller is denser, larger reaches further." },
 	{ "rainstorm", "field_rate", &g_config.rainstorm.fieldRate, false, 1, 100, 1, "Blowing leaves and mist: patches created per second", "How fast the field fills in as it builds and as you walk." },
 	{ "rainstorm", "field_lead", &g_config.rainstorm.fieldLead, false, 0, 100, 5, "Blowing leaves and mist: lean ahead when moving (%)", "While you move the field shifts ahead of you. 0 keeps it centred on you, 100 puts you at its back edge." },
+	{ "rainstorm", "field_move", &g_config.rainstorm.fieldMove, true, 0, 1, 0, "Blowing leaves and mist: move patches along", "On: a patch you leave behind is moved ahead, carrying on. Off: it fades out and a new one is made ahead. Fogs, hazes, glows and smoke that never die away by themselves are always made anew." },
 	{ "rainstorm", "wind_volume", &g_config.rainstorm.windVolume, false, 0, 300, 5, "Wind volume (%)", nullptr },
 	{ "rainstorm", "wind_low_pass", &g_config.rainstorm.windLowPass, false, 0, 2000, 10, "Wind: only tones below (Hz)", "0 is the whole wind, whistle and all, as shipped. A low number leaves only its bass." },
 	{ "rainstorm", "indoor_wind", &g_config.rainstorm.indoorWind, true, 0, 1, 0, "Muffled wind underground", nullptr },
@@ -725,9 +789,10 @@ const Setting kSettings[] = {
 	{ "sandstorm", "layer2", &g_config.sand.layer[1], false, 0, kSandEffectCount - 1, 1, "Blowing sand: second effect", "Comes in as the storm builds." },
 	{ "sandstorm", "layer3", &g_config.sand.layer[2], false, 0, kSandEffectCount - 1, 1, "Blowing sand: third effect", "Comes in last, at the height of the storm." },
 	{ "sandstorm", "field_radius", &g_config.sand.fieldRadius, false, 0, kMaxFieldRadius, 1, "Blowing sand: how far out (patches)", "Patches of each effect in every direction from where you stand. 1 is a 3 by 3 field, 2 is 5 by 5, up to 5 (11 by 11). More costs frame rate." },
-	{ "sandstorm", "field_spacing", &g_config.sand.fieldSpacing, false, 5, 60, 1, "Blowing sand: patch spacing (sub-tiles)", "Distance between patches. Smaller is denser, larger reaches further." },
+	{ "sandstorm", "field_spacing", &g_config.sand.fieldSpacing, false, 5, 60, 1, "Blowing sand: patch spacing (tiles)", "Distance between patches. Smaller is denser, larger reaches further." },
 	{ "sandstorm", "field_rate", &g_config.sand.fieldRate, false, 1, 100, 1, "Blowing sand: patches created per second", "How fast the field fills in as a storm builds and as you walk. Low lets it creep in, high is all at once. A dense field needs a high rate to keep up with you running." },
 	{ "sandstorm", "field_lead", &g_config.sand.fieldLead, false, 0, 100, 5, "Blowing sand: lean ahead when moving (%)", "While you move the field shifts ahead of you, so sand has time to build up before you reach it. 0 keeps it centred on you, 100 puts you at its back edge." },
+	{ "sandstorm", "field_move", &g_config.sand.fieldMove, true, 0, 1, 0, "Blowing sand: move patches along", "On: a patch you leave behind is moved ahead, carrying on. Off: it fades out and a new one is made ahead. Fogs, hazes, glows and smoke that never die away by themselves are always made anew." },
 	{ "sandstorm", "wind_volume", &g_config.sand.windVolume, false, 0, 300, 5, "Wind volume (%)", nullptr },
 	{ "sandstorm", "wind_low_pass", &g_config.sand.windLowPass, false, 0, 2000, 10, "Wind: only tones below (Hz)", "0 is the whole wind. A low number leaves only its bass: a deep roar without the whistling." },
 	{ "sandstorm", "indoor_wind", &g_config.sand.indoorWind, true, 0, 1, 0, "Muffled wind in town and underground", nullptr },
@@ -740,10 +805,11 @@ const Setting kSettings[] = {
 	{ "sandstorm", "devil_min_distance", &g_config.devil.minDistance, false, 2, 30, 1, "Dust devils: nearest one stands up (tiles)", "Never nearer than its reach: none stands up on you." },
 	{ "sandstorm", "devil_max_distance", &g_config.devil.maxDistance, false, 4, 34, 1, "Dust devils: farthest one stands up (tiles)", nullptr },
 	{ "sandstorm", "devil_life", &g_config.devil.life, false, 1, 60, 1, "Dust devil: how long it stands (seconds)", nullptr },
-	{ "sandstorm", "devil_reach", &g_config.devil.reach, false, 1, 20, 1, "Dust devil: how far it drains (tiles)", "From its middle." },
+	{ "sandstorm", "devil_reach", &g_config.devil.reach, false, 10, 200, 1, "Dust devil: how far it drains (tiles)", "From its middle, to a tenth of a tile.", true },
 	{ "sandstorm", "devil_whirlwind", &g_config.devil.whirlwind, false, 1, kDevilEffectCount - 1, 1, "Dust devil: the whirlwind", "A number from the list that horror devil shows in the console; 1 is the Druid's Tornado." },
 	{ "sandstorm", "devil_speed", &g_config.devil.speed, false, 0, 100, 1, "Dust devil: how fast it drifts (tenths of a tile a second)", "Each wanders off slowly in a direction of its own, and the drain goes with it. 15 is a tile and a half a second; 0: it stands where it formed." },
 	{ "sandstorm", "devil_volume", &g_config.devil.volume, false, 0, 300, 5, "Dust devils: gust volume (%)", "A hard gust of wind as a group stands up. 0 is none." },
+	{ "sandstorm", "devil_missile", &g_config.devil.missile, true, 0, 1, 0, "Dust devils are the game's own Tornado", "The game draws, moves and sounds them (the D2RMM mod's sandstorm rows). Off: the plugin puts up the effect devil_whirlwind names instead." },
 
 	{ nullptr, nullptr, nullptr, false, 0, 0, 0, "Act 3: monsoons", nullptr },
 	{ "monsoon", "enabled", &g_config.monsoon.enabled, true, 0, 1, 0, "Monsoons in Act 3", "Needs the mod's Monsoons in Act 3 option, with Always night on. Rain, lightning and thunder carry on." },
@@ -768,9 +834,10 @@ const Setting kSettings[] = {
 	{ "monsoon", "layer5", &g_config.monsoon.layer[4], false, 0, kMonsoonEffectCount - 1, 1, "Blowing mist: fifth effect", nullptr },
 	{ "monsoon", "layer6", &g_config.monsoon.layer[5], false, 0, kMonsoonEffectCount - 1, 1, "Blowing mist: sixth effect", nullptr },
 	{ "monsoon", "field_radius", &g_config.monsoon.fieldRadius, false, 0, kMaxFieldRadius, 1, "Blowing mist: how far out (patches)", "Patches of each effect in every direction from where you stand. 1 is a 3 by 3 field, up to 5 (11 by 11). More costs frame rate." },
-	{ "monsoon", "field_spacing", &g_config.monsoon.fieldSpacing, false, 5, 60, 1, "Blowing mist: patch spacing (sub-tiles)", "Distance between patches. Smaller is denser, larger reaches further." },
+	{ "monsoon", "field_spacing", &g_config.monsoon.fieldSpacing, false, 5, 60, 1, "Blowing mist: patch spacing (tiles)", "Distance between patches. Smaller is denser, larger reaches further." },
 	{ "monsoon", "field_rate", &g_config.monsoon.fieldRate, false, 1, 100, 1, "Blowing mist: patches created per second", "How fast the field fills in as a monsoon builds and as you walk." },
 	{ "monsoon", "field_lead", &g_config.monsoon.fieldLead, false, 0, 100, 5, "Blowing mist: lean ahead when moving (%)", "While you move the field shifts ahead of you. 0 keeps it centred on you, 100 puts you at its back edge." },
+	{ "monsoon", "field_move", &g_config.monsoon.fieldMove, true, 0, 1, 0, "Blowing mist: move patches along", "On: a patch you leave behind is moved ahead, carrying on. Off: it fades out and a new one is made ahead. Fogs, hazes, glows and smoke that never die away by themselves are always made anew." },
 	{ "monsoon", "wind_volume", &g_config.monsoon.windVolume, false, 0, 300, 5, "Wind volume (%)", nullptr },
 	{ "monsoon", "wind_low_pass", &g_config.monsoon.windLowPass, false, 0, 2000, 10, "Wind: only tones below (Hz)", "0 is the whole wind, whistle and all, as shipped. A low number leaves only its bass." },
 	{ "monsoon", "indoor_wind", &g_config.monsoon.indoorWind, true, 0, 1, 0, "Muffled wind in the Kurast Docks and underground", nullptr },
@@ -802,9 +869,10 @@ const Setting kSettings[] = {
 	{ "ashstorm", "layer5", &g_config.ash.layer[4], false, 0, kAshEffectCount - 1, 1, "Blowing ash: fifth effect", nullptr },
 	{ "ashstorm", "layer6", &g_config.ash.layer[5], false, 0, kAshEffectCount - 1, 1, "Blowing ash: sixth effect", nullptr },
 	{ "ashstorm", "field_radius", &g_config.ash.fieldRadius, false, 0, kMaxFieldRadius, 1, "Blowing ash: how far out (patches)", "Patches of each effect in every direction from where you stand. 1 is a 3 by 3 field, up to 5 (11 by 11). More costs frame rate." },
-	{ "ashstorm", "field_spacing", &g_config.ash.fieldSpacing, false, 5, 60, 1, "Blowing ash: patch spacing (sub-tiles)", "Distance between patches. Smaller is denser, larger reaches further." },
+	{ "ashstorm", "field_spacing", &g_config.ash.fieldSpacing, false, 5, 60, 1, "Blowing ash: patch spacing (tiles)", "Distance between patches. Smaller is denser, larger reaches further." },
 	{ "ashstorm", "field_rate", &g_config.ash.fieldRate, false, 1, 100, 1, "Blowing ash: patches created per second", "How fast the field fills in as a storm builds and as you walk." },
 	{ "ashstorm", "field_lead", &g_config.ash.fieldLead, false, 0, 100, 5, "Blowing ash: lean ahead when moving (%)", "While you move the field shifts ahead of you. 0 keeps it centred on you, 100 puts you at its back edge." },
+	{ "ashstorm", "field_move", &g_config.ash.fieldMove, true, 0, 1, 0, "Blowing ash: move patches along", "On: a patch you leave behind is moved ahead, carrying on. Off: it fades out and a new one is made ahead. Fogs, hazes, glows and smoke that never die away by themselves are always made anew." },
 	{ "ashstorm", "wind_volume", &g_config.ash.windVolume, false, 0, 300, 5, "Wind volume (%)", nullptr },
 	{ "ashstorm", "wind_low_pass", &g_config.ash.windLowPass, false, 0, 2000, 10, "Wind: only tones below (Hz)", "0 is the whole wind. A low number leaves only its bass: a deep roar without the whistling. 100 as shipped." },
 	{ "ashstorm", "indoor_wind", &g_config.ash.indoorWind, true, 0, 1, 0, "Muffled wind in the Pandemonium Fortress", "The fire is muffled with it." },
@@ -849,9 +917,10 @@ const Setting kSettings[] = {
 	{ "blizzard", "layer5", &g_config.blizzard.layer[4], false, 0, kSnowEffectCount - 1, 1, "Blowing snow: fifth effect", nullptr },
 	{ "blizzard", "layer6", &g_config.blizzard.layer[5], false, 0, kSnowEffectCount - 1, 1, "Blowing snow: sixth effect", nullptr },
 	{ "blizzard", "field_radius", &g_config.blizzard.fieldRadius, false, 0, kMaxFieldRadius, 1, "Blowing snow: how far out (patches)", "Patches of each effect in every direction from where you stand. 1 is a 3 by 3 field, up to 5 (11 by 11). More costs frame rate." },
-	{ "blizzard", "field_spacing", &g_config.blizzard.fieldSpacing, false, 5, 60, 1, "Blowing snow: patch spacing (sub-tiles)", "Distance between patches. Smaller is denser, larger reaches further." },
+	{ "blizzard", "field_spacing", &g_config.blizzard.fieldSpacing, false, 5, 60, 1, "Blowing snow: patch spacing (tiles)", "Distance between patches. Smaller is denser, larger reaches further." },
 	{ "blizzard", "field_rate", &g_config.blizzard.fieldRate, false, 1, 100, 1, "Blowing snow: patches created per second", "How fast the field fills in as a blizzard builds and as you walk." },
 	{ "blizzard", "field_lead", &g_config.blizzard.fieldLead, false, 0, 100, 5, "Blowing snow: lean ahead when moving (%)", "While you move the field shifts ahead of you. 0 keeps it centred on you, 100 puts you at its back edge." },
+	{ "blizzard", "field_move", &g_config.blizzard.fieldMove, true, 0, 1, 0, "Blowing snow: move patches along", "On: a patch you leave behind is moved ahead, carrying on. Off: it fades out and a new one is made ahead. Fogs, hazes, glows and smoke that never die away by themselves are always made anew." },
 	{ "blizzard", "wind_volume", &g_config.blizzard.windVolume, false, 0, 300, 5, "Wind volume (%)", nullptr },
 	{ "blizzard", "wind_low_pass", &g_config.blizzard.windLowPass, false, 0, 2000, 10, "Wind: only tones below (Hz)", "0 is the whole wind, whistle and all, as shipped. A low number leaves only its bass." },
 	{ "blizzard", "indoor_wind", &g_config.blizzard.indoorWind, true, 0, 1, 0, "Muffled wind in Harrogath and underground", nullptr },
@@ -894,8 +963,16 @@ void SetSetting(const Setting& setting, int number) {
 	*setting.target = setting.isBool ? (number != 0 ? 1 : 0) : Clamp(number, setting.min, setting.max);
 }
 
+// "3.7" -> 37, "4" -> 40 (an older file's whole number reads as it always did)
+int TenthsOf(const char* value) {
+	return static_cast<int>(std::lround(atof(value) * 10.0));
+}
+
 void ApplyConfigValue(const char* section, const char* key, const char* value) {
 	int number = 0;
+	while (*value == ' ' || *value == '"' || *value == '\'') { // a value written as text ("5", 'true') reads like the bare one
+		++value;
+	}
 	if (strncmp(value, "true", 4) == 0) {
 		number = 1;
 	} else if (strncmp(value, "false", 5) == 0) {
@@ -905,9 +982,11 @@ void ApplyConfigValue(const char* section, const char* key, const char* value) {
 	}
 	// keys this version does not know (from an older or newer file) are skipped
 	if (const Setting* setting = FindSetting(section, strlen(section), key)) {
-		SetSetting(*setting, number);
+		SetSetting(*setting, setting->tenths ? TenthsOf(value) : number);
 	}
 }
+
+void NormalizeStorms(); // each storm's pairs, from the storm table (below it)
 
 // Every value inside its limits, and the second of each pair never below the first.
 void NormalizeConfig() {
@@ -929,21 +1008,16 @@ void NormalizeConfig() {
 	atLeast(g_config.maxInterval, g_config.minInterval);
 	atLeast(g_config.maxLife, g_config.minLife);
 	atLeast(g_config.maxDistance, g_config.minDistance);
-	for (StormConfig* storm : { &g_config.sand, &g_config.ash, &g_config.blizzard }) {
-		atLeast(storm->calmMax, storm->calmMin);
-		atLeast(storm->lengthMax, storm->lengthMin);
-	}
+	NormalizeStorms();
 	atLeast(g_config.ambientMax, g_config.ambientMin);
 	atLeast(g_config.stormMaxInterval, g_config.stormMinInterval);
 	atLeast(g_config.hitsMax, g_config.hitsMin);
 	atLeast(g_config.directHitDamageMax, g_config.directHitDamage);
 	atMost(g_config.maxGroup, g_config.maxAlive);
 	atMost(g_config.boltMinDistance, g_config.boltSpread);
-	atLeast(g_config.burstMaxInterval, g_config.burstMinInterval);
-	atLeast(g_config.gustMaxInterval, g_config.gustMinInterval);
 	atLeast(g_config.devil.maxInterval, g_config.devil.minInterval);
 	atLeast(g_config.devil.countMax, g_config.devil.countMin);
-	atLeast(g_config.devil.minDistance, g_config.devil.reach + 1); // none stands up on the player
+	atLeast(g_config.devil.minDistance, (g_config.devil.reach + 9) / 10 + 1); // none stands up on the player (reach in tenths)
 	atLeast(g_config.devil.maxDistance, g_config.devil.minDistance);
 	for (ShowerConfig* shower : { &g_config.meteor, &g_config.ice }) {
 		atLeast(shower->maxInterval, shower->minInterval);
@@ -1053,6 +1127,8 @@ const Setting* MenuFind(const char* key) {
 void SettingText(const Setting& setting, char* out, size_t outSize) {
 	if (setting.isBool) {
 		snprintf(out, outSize, "%s", *setting.target != 0 ? "true" : "false");
+	} else if (setting.tenths) {
+		snprintf(out, outSize, "%d.%d", *setting.target / 10, *setting.target % 10);
 	} else {
 		snprintf(out, outSize, "%d", *setting.target);
 	}
@@ -1133,15 +1209,74 @@ size_t RewriteConfig(const char* text, const char* section, const char* key, con
 	return used;
 }
 
-void SaveConfigValue(const char* section, const char* key, const char* value) {
-	static char text[65536]; // the reference file with every setting is about 30 KB
-	static char result[73728];
-	memset(text, 0, sizeof(text));
-	if (g_ctx == nullptr || !g_ctx->ReadConfig(text, sizeof(text) - 1)) {
+// Changed settings are written to horror-night.toml together, a moment after the last change
+// (each write reads and rewrites the whole file, and a menu slider or a console command changes
+// several at once): SaveConfigValue only notes the value, FlushConfig writes them all.
+struct PendingValue {
+	char section[32];
+	char key[48];
+	char value[32];
+};
+constexpr int    kMaxPending = 48;
+PendingValue     g_pending[kMaxPending];
+int              g_pendingCount = 0;   // under g_pendingLock
+uint64_t         g_pendingAt    = 0;   // tick count of the last change
+SRWLOCK          g_pendingLock  = SRWLOCK_INIT;
+std::atomic<bool> g_pendingAny { false };
+constexpr uint64_t kSaveDelayMs = 750;
+
+void FlushConfig() {
+	static PendingValue values[kMaxPending];
+	AcquireSRWLockExclusive(&g_pendingLock);
+	const int count = g_pendingCount;
+	memcpy(values, g_pending, sizeof(PendingValue) * static_cast<size_t>(count));
+	g_pendingCount = 0;
+	g_pendingAny   = false;
+	ReleaseSRWLockExclusive(&g_pendingLock);
+	if (count == 0 || g_ctx == nullptr) {
 		return;
 	}
-	RewriteConfig(text, section, key, value, result, sizeof(result));
-	static_cast<void>(g_ctx->WriteConfig(result));
+	static char text[73728]; // the reference file with every setting is about 30 KB
+	static char result[73728];
+	memset(text, 0, sizeof(text));
+	if (!g_ctx->ReadConfig(text, 65535)) {
+		return;
+	}
+	for (int i = 0; i < count; ++i) {
+		RewriteConfig(text, values[i].section, values[i].key, values[i].value, result, sizeof(result));
+		memcpy(text, result, sizeof(text) - 1);
+		text[sizeof(text) - 1] = '\0';
+	}
+	static_cast<void>(g_ctx->WriteConfig(text));
+}
+
+// From the frame: writes what has changed once nothing has for a moment.
+void FlushConfigWhenDue(uint64_t now) {
+	if (g_pendingAny.load(std::memory_order_relaxed) && now - g_pendingAt >= kSaveDelayMs) {
+		FlushConfig();
+	}
+}
+
+void SaveConfigValue(const char* section, const char* key, const char* value) {
+	AcquireSRWLockExclusive(&g_pendingLock);
+	int slot = 0;
+	while (slot < g_pendingCount && (strcmp(g_pending[slot].section, section) != 0 || strcmp(g_pending[slot].key, key) != 0)) {
+		++slot;
+	}
+	const bool full = slot == kMaxPending;
+	if (!full) {
+		snprintf(g_pending[slot].section, sizeof(g_pending[slot].section), "%s", section);
+		snprintf(g_pending[slot].key, sizeof(g_pending[slot].key), "%s", key);
+		snprintf(g_pending[slot].value, sizeof(g_pending[slot].value), "%s", value);
+		g_pendingCount = slot == g_pendingCount ? g_pendingCount + 1 : g_pendingCount;
+	}
+	g_pendingAt  = GetTickCount64();
+	g_pendingAny = true;
+	ReleaseSRWLockExclusive(&g_pendingLock);
+	if (full) { // a great many at once: what is waiting goes now, and this one with the next
+		FlushConfig();
+		SaveConfigValue(section, key, value);
+	}
 }
 
 bool MenuSet(const char* key, const char* value, char* error, uint32_t errorSize) {
@@ -1155,7 +1290,7 @@ bool MenuSet(const char* key, const char* value, char* error, uint32_t errorSize
 	while (*value == ' ' || *value == '"') {
 		++value;
 	}
-	SetSetting(*setting, setting->isBool ? ((strncmp(value, "true", 4) == 0 || value[0] == '1') ? 1 : 0) : atoi(value));
+	SetSetting(*setting, setting->isBool ? ((strncmp(value, "true", 4) == 0 || value[0] == '1') ? 1 : 0) : setting->tenths ? TenthsOf(value) : atoi(value));
 	NormalizeConfig();
 	char text[32];
 	SettingText(*setting, text, sizeof(text));
@@ -1179,16 +1314,28 @@ bool BuildMenuText() {
 			continue;
 		}
 		used += static_cast<size_t>(snprintf(g_menuText + used, sizeof(g_menuText) - used, "key = \"%s_%s\"\ntype = \"%s\"\nlabel = \"%s\"\n", setting.section, setting.key,
-			setting.isBool ? "bool" : "int", setting.label));
+			setting.isBool ? "bool" : setting.tenths ? "float" : "int", setting.label));
 		if (setting.note != nullptr) {
 			used += static_cast<size_t>(snprintf(g_menuText + used, sizeof(g_menuText) - used, "note = \"%s\"\n", setting.note));
 		}
-		if (!setting.isBool) {
+		if (setting.tenths) {
+			used += static_cast<size_t>(snprintf(g_menuText + used, sizeof(g_menuText) - used, "min = %.1f\nmax = %.1f\nstep = %.1f\nshift_step = %.1f\nctrl_step = %.1f\ndecimals = 1\n",
+				setting.min / 10.0, setting.max / 10.0, setting.step / 10.0, setting.step * 5 / 10.0, setting.step * 10 / 10.0));
+		} else if (!setting.isBool) {
 			used += static_cast<size_t>(snprintf(g_menuText + used, sizeof(g_menuText) - used, "min = %d\nmax = %d\nstep = %d\nshift_step = %d\nctrl_step = %d\n", setting.min,
 				setting.max, setting.step, setting.step * 5, setting.step * 10));
 		}
 	}
 	return true;
+}
+
+// A pointer into executable memory (a function of a loaded module).
+bool IsCode(const void* address) {
+	MEMORY_BASIC_INFORMATION info {};
+	if (address == nullptr || VirtualQuery(address, &info, sizeof(info)) != sizeof(info) || info.State != MEM_COMMIT) {
+		return false;
+	}
+	return (info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
 }
 
 void JoinSettingsMenu() {
@@ -1210,6 +1357,21 @@ void JoinSettingsMenu() {
 	acquired.structSize = D2RL::PluginCommunication::AcquiredServiceSize;
 	if (communication->acquireService(g_ctx, &request, &acquired) != D2RL::PluginCommunication::Result::Success || acquired.table == nullptr) {
 		return; // I Hate TOMLs is not installed, or has not loaded yet
+	}
+	// Its table is not published in an SDK header: "add" at +8 is what version 1 has (as other
+	// plugins use it). The loader's rule is that a later version keeps the old fields and a
+	// breaking change gets a new name, so a later version is used too, but only when the table
+	// is as long as asked and "add" points at code.
+	if (acquired.tableSize < request.minimumTableSize || !IsCode(*reinterpret_cast<const void* const*>(static_cast<const char*>(acquired.table) + 8))) {
+		Log("settings menu: I Hate TOMLs' table (version %u, %u bytes) is not as expected - not joined", acquired.serviceVersion, acquired.tableSize);
+		g_menuJoined = true; // not asked again
+		if (communication->releaseService != nullptr) {
+			communication->releaseService(g_ctx, acquired.handle);
+		}
+		return;
+	}
+	if (acquired.serviceVersion != 1) {
+		Log("settings menu: I Hate TOMLs offers version %u of its menu (this plugin was made for 1)", acquired.serviceVersion);
 	}
 
 	if (!BuildMenuText()) {
@@ -1314,13 +1476,26 @@ uint32_t UnitId(Unit* unit) { return *reinterpret_cast<uint32_t*>(static_cast<ch
 uint32_t UnitMode(Unit* unit) { return *reinterpret_cast<uint32_t*>(static_cast<char*>(unit) + 0x0c); }
 
 uint32_t GameFrame(Game* game) { return *reinterpret_cast<uint32_t*>(static_cast<char*>(game) + 0x170); }
-uint8_t  GameBank(Game* game) { return *reinterpret_cast<uint8_t*>(static_cast<char*>(game) + 0x106); }
+// The game's data bank (1-3); 0 when the byte read is not one (a game whose layout has changed):
+// then nothing of the plugin's is looked up by it.
+uint8_t GameBank(Game* game) {
+	const uint8_t bank = *reinterpret_cast<uint8_t*>(static_cast<char*>(game) + 0x106);
+	if (bank > 3) {
+		static bool logged = false;
+		if (!logged) {
+			logged = true;
+			Log("server: the game's data bank reads %u (expected 1-3) - this game's layout differs; rows are not looked up", bank);
+		}
+		return 0;
+	}
+	return bank;
+}
 
 // ---------------------------------------------------------------- phantoms (server)
 
 
 constexpr int kMaxClasses  = 600;
-constexpr int kMaxLevels   = 256;
+constexpr int kMaxLevels   = 1024; // level ids (vanilla ends at 136; mods add more)
 constexpr int kMaxRows     = 8192;
 constexpr int kMaxPerLevel = 50;
 constexpr int kDiabloClass = 243; // monstats row of Diablo
@@ -1411,7 +1586,8 @@ int LevelUnder(int level) {
 std::atomic<bool> g_diabloDead { false }; // Diablo died in this game: no more phantoms
 
 ClassList         g_classes[4]; // by data bank 1..3
-std::atomic<bool> g_serverReady { false };
+std::atomic<bool> g_serverReady { false };   // the server tick runs: lightning bolts, meteors, ice, dust devils
+std::atomic<bool> g_phantomsReady { false }; // ...and the game code the phantoms need is there too
 std::atomic<bool> g_forceSpawn { false };
 std::atomic<int>  g_aliveCount { 0 };
 std::atomic<int>  g_totalSpawned { 0 };
@@ -1437,8 +1613,15 @@ int                   g_flashHitsLeft = 0; // flickers still to come in the curr
 uint32_t              g_flashNextHit = 0;  // frame of the next flicker
 bool                  g_flashDirect  = false; // this strike lands on the players
 bool                  g_flashFirst   = false; // its first flicker is still to come
+std::atomic<bool>     g_flashAnywhere { false }; // the next strike was asked for in the console: its bolts fall outside the storm too
+bool                  g_flashEverywhere = false; // the current strike's
 int                   g_flashLogs    = 0;
 int                   g_lightningRow[4] = { -1, -1, -1, -1 }; // missiles row by data bank
+// The dust devils' Tornado rows (Param5 4250) by data bank and by their speed (Vel 0-8), and the
+// rows' Skill (the Druid's Tornado).
+constexpr int         kDevilSpeeds = 9;
+int                   g_devilRow[4][kDevilSpeeds] = { { -1, -1, -1, -1, -1, -1, -1, -1, -1 }, { -1, -1, -1, -1, -1, -1, -1, -1, -1 }, { -1, -1, -1, -1, -1, -1, -1, -1, -1 }, { -1, -1, -1, -1, -1, -1, -1, -1, -1 } };
+int                   g_devilSkill[4] = { 245, 245, 245, 245 };
 int                   g_lightningSkill[4] = { 57, 57, 57, 57 }; // the row's Skill (Thunder Storm)
 std::atomic<int>      g_testRow { -1 };        // "horror test <row>": fire this missiles row once
 
@@ -1453,6 +1636,7 @@ struct ShowerHit {
 	int32_t  y;
 	uint32_t dropAt  = 0;     // the frame it is dropped, when its marker is given a head start
 	bool     pending = false; // not dropped yet
+	int      level   = 0;     // where it was aimed: it lands on (and hurts) a player who is still there
 };
 constexpr uint32_t kShowerFallFrames = 60; // the Meteor row's Range (both are copies of it): from its appearing to its landing
 constexpr uint32_t kShowerLandMs     = 59 * 40; // the same in milliseconds, as the client shows it (the Meteor row's CltParam1 frames)
@@ -1495,6 +1679,12 @@ struct PlayerList {
 	int   count = 0;
 	Unit* units[kMaxPlayers] {};
 };
+
+// The level a player is in, 0 when they have no room (between levels).
+int PlayerLevel(Unit* player);
+// What a level's storm is like where the player stands (lightning with its flash, or only thunder).
+enum class Area { None, Outdoor, Indoor };
+Area StormArea(int level);
 
 void CollectPlayer(Game*, Unit* unit, void* user) {
 	auto* list = static_cast<PlayerList*>(user);
@@ -1573,6 +1763,9 @@ int TwinOf(const ClassList* classes, uint32_t monsterClass) {
 
 // ---- what the client half needs to know (single player: same process) ----
 std::atomic<uint32_t> g_localPlayerId { 0 };
+// The local player's unit id as the client's events give it (0xffffffff: not known). The server
+// half puts that player first in its list, so a TCP/IP host's own effects are drawn for the host.
+std::atomic<uint32_t> g_clientPlayerId { 0xffffffffu };
 std::atomic<int32_t>  g_realLife { 0 };       // 1/256 units
 std::atomic<bool>     g_haunting { false };   // a townsfolk haunting is running
 std::atomic<uint32_t> g_hauntCount { 0 };     // bumped when one starts (the client plays a sting)
@@ -1787,6 +1980,10 @@ struct Devil {
 	uint32_t nextDrain;
 	float    driftX = 0.0f; // it wanders off from the moment it forms: places a second
 	float    driftY = 0.0f;
+	int      level  = 0;    // where it formed: it drains its player only while they are still there
+	uint32_t missileId = 0; // the game's Tornado it is (0: the plugin's effect, placed by the drift above)
+	int32_t  lastX = 0;     // where the missile was last seen (for the log of how far it went)
+	int32_t  lastY = 0;
 };
 // Where a dust devil is at a frame: where it formed, and on from there at its drift.
 inline void DevilPlace(const Devil& devil, uint32_t frame, float* xy) {
@@ -1795,6 +1992,9 @@ inline void DevilPlace(const Devil& devil, uint32_t frame, float* xy) {
 	xy[1] = static_cast<float>(devil.y) + devil.driftY * seconds;
 }
 constexpr int         kMaxDevils = 48;
+int                   g_devilGroupLevel  = 0; // the level of the group standing (0: none), for its line in the log
+int                   g_devilGroupDrains = 0;
+int                   g_devilGroupSpared = 0; // drains it would have made on its player in town or another level
 Devil                 g_devils[kMaxDevils];
 int                   g_devilCount = 0;
 std::atomic<uint32_t> g_devilRequests { 0 };
@@ -1804,10 +2004,67 @@ std::atomic<int>      g_devilTotal { 0 };
 std::atomic<int>      g_devilDrains { 0 };
 uint64_t              g_devilNext = 0;     // client side: tick count of the next one, 0 = not scheduled
 void WorldDevils(Game* game, const struct PlayerList& players);
+std::atomic<bool> g_devilsShowable { false }; // client side: a dust devil can be put up here (and removed again)
 void PlayDevilGust(float gain);
 std::atomic<int> g_impactTest { 0 }; // "horror impact show <n>": play that effect at the player's feet
 
+int PlayerLevel(Unit* player) {
+	Room* room = Engine<UnitRoomFn>(kUnitRoom)(player);
+	return room != nullptr ? Engine<RoomLevelFn>(kRoomLevel)(room) : 0;
+}
+
+// Drops whatever the server has under way or was asked for: a strike's remaining hits, volleys
+// and their aimed hits still to land, standing dust devils, tests. (Phantoms are left to the
+// phantom loop, which takes them out of the game while the plugin is off.)
+int  RemoveOurMissiles(Game* game);
+void ForgetOurMissiles();
+// first: the frame it went off (it is called on every frame while off); what was under way is said once
+void StopServerEvents(Game* game, bool first) {
+	const int removed = RemoveOurMissiles(game);
+	if (first) {
+		int volleys = 0;
+		for (const Shower& shower : g_showers) {
+			volleys += shower.left + shower.hitCount;
+		}
+		Log("plugin: off - server dropped %d standing dust devils, %d meteors/ice still to fall or land, %d lightning hits; %d of its missiles taken out of the game",
+			g_devilCount, volleys, g_flashHitsLeft, removed);
+	}
+	g_flashHitsLeft = 0;
+	g_flashSeen     = g_flashRequests.load(std::memory_order_relaxed);
+	for (Shower& shower : g_showers) {
+		shower.left     = 0;
+		shower.hitCount = 0;
+		shower.aimed    = false;
+		shower.seen     = shower.requests.load(std::memory_order_relaxed);
+		shower.force    = false;
+	}
+	g_devilCount = 0;
+	g_devilSeen  = g_devilRequests.load(std::memory_order_relaxed);
+	g_devilForce = 0;
+	g_devilShow  = 0;
+	g_devilAgain = 0;
+	g_impactTest = 0;
+	g_testRow    = -1;
+	g_forceSpawn = false;
+	g_forceHaunt = false;
+	g_haunting   = false;
+}
+
+// The phantom rows and the level table are built when the game's tables are (re)loaded, which
+// another plugin can have done in the middle of a game, on another thread: the tick does not read
+// them while they are rebuilt (it skips that frame), and they are not rebuilt under the tick.
+SRWLOCK g_tablesLock = SRWLOCK_INIT;
+void    ServerTickLocked(Game* game);
+
 void ServerTick(Game* game) {
+	if (!TryAcquireSRWLockShared(&g_tablesLock)) {
+		return;
+	}
+	ServerTickLocked(game);
+	ReleaseSRWLockShared(&g_tablesLock);
+}
+
+void ServerTickLocked(Game* game) {
 	const uint32_t frame = GameFrame(game);
 	if (game != g_game || frame < g_lastFrame) {
 		// a new game: units of the old one are gone with it
@@ -1828,16 +2085,26 @@ void ServerTick(Game* game) {
 		}
 		g_devilCount = 0;
 		g_devilSeen  = g_devilRequests.load(std::memory_order_relaxed);
+		ForgetOurMissiles();
 	}
 	g_lastFrame = frame;
 
 	// No phantom rows in this game's data (the D2RMM mod's phantoms are off): no phantoms, but the
 	// storm's bolts still fall, so this tick goes on for them.
-	const ClassList* classes = ClassesFor(game);
+	const ClassList* classes = g_phantomsReady.load(std::memory_order_relaxed) ? ClassesFor(game) : nullptr;
 	if (classes == nullptr) {
 		g_forceSpawn = false;
 		g_forceHaunt = false;
 	}
+
+	// The plugin switched off (its setting, its key): what is under way stops with it. Standing dust
+	// devils, aimed meteors and ice still to land and the rest of a strike are dropped (they are no
+	// longer shown either), and what the client or the console asked for meanwhile is let go.
+	static bool wasOn = true;
+	if (g_config.pluginEnabled == 0) {
+		StopServerEvents(game, wasOn);
+	}
+	wasOn = g_config.pluginEnabled != 0;
 
 	// Most frames have nothing to do: no phantom alive, no strike or volley in progress, no spawn
 	// due. (No spawn is ever due with phantoms switched off or Diablo dead: without those two
@@ -1862,6 +2129,32 @@ void ServerTick(Game* game) {
 
 	PlayerList players;
 	Engine<IterPlayersFn>(kIterPlayers)(game, CollectPlayer, &players);
+	// The local player first: what the plugin shows (devils, markers, impacts) is drawn by this
+	// process's client, so it is made for this player. In a TCP/IP game the host's list is not in
+	// any order of ours; the client's events say who the host is.
+	const uint32_t clientId = g_clientPlayerId.load(std::memory_order_relaxed);
+	if (players.count > 1 && clientId != 0xffffffffu && UnitId(players.units[0]) != clientId) {
+		bool found = false;
+		for (int i = 1; i < players.count; ++i) {
+			found = found || UnitId(players.units[i]) == clientId;
+		}
+		static int logs = 0;
+		if (!found && ++logs <= 3) {
+			Log("server: the local player (id %u) is not among the game's %d players - the first is taken as local", clientId, players.count);
+		}
+	}
+	for (int i = 1; i < players.count && clientId != 0xffffffffu; ++i) {
+		if (UnitId(players.units[i]) == clientId) {
+			Unit* const first = players.units[0];
+			players.units[0]  = players.units[i];
+			players.units[i]  = first;
+			static int logs = 0;
+			if (++logs <= 3) {
+				Log("server: %d players, the local one (id %u) was number %d in the game's list", players.count, clientId, i + 1);
+			}
+			break;
+		}
+	}
 
 	int32_t playerPos[kMaxPlayers][2] {};
 	for (int i = 0; i < players.count; ++i) {
@@ -1900,15 +2193,32 @@ void ServerTick(Game* game) {
 		}
 	}
 	if (classes == nullptr) {
-		g_aliveCount = 0;
-		return; // no phantoms in this game's data
+		// no phantoms in this game's data (any more: the tables were loaded again): the ones still
+		// about are taken out of the game, not left behind with their unkillable life
+		for (int i = 0; i < g_phantomCount && g_phantomsReady.load(std::memory_order_relaxed); ++i) {
+			Unit* unit = Engine<FindUnitFn>(kFindUnit)(game, 1, g_phantoms[i].id);
+			if (unit != nullptr && UnitType(unit) == 1 && UnitMode(unit) != 0 && UnitMode(unit) != 12) {
+				Vanish(game, unit);
+			}
+		}
+		g_phantomCount = 0;
+		g_aliveCount   = 0;
+		return;
 	}
 
 	// existing phantoms: expire, lose, or hit
 	for (int i = 0; i < g_phantomCount;) {
 		Phantom& phantom = g_phantoms[i];
 		Unit*    unit    = Engine<FindUnitFn>(kFindUnit)(game, 1, phantom.id);
-		bool     drop    = unit == nullptr || UnitType(unit) != 1 || !IsPhantomClass(classes, UnitClass(unit));
+		bool     drop    = unit == nullptr || UnitType(unit) != 1;
+		if (!drop && !IsPhantomClass(classes, UnitClass(unit))) {
+			// the tables were loaded again and its row is no longer marked: still one of ours (with
+			// its unkillable life), so it is taken out of the game rather than left behind
+			if (UnitMode(unit) != 0 && UnitMode(unit) != 12) {
+				Vanish(game, unit);
+			}
+			drop = true;
+		}
 		if (!drop) {
 			const uint32_t mode = UnitMode(unit);
 			if (mode == 0 || mode == 12) {
@@ -1928,7 +2238,7 @@ void ServerTick(Game* game) {
 					}
 				}
 
-				if (frame >= phantom.expireFrame || nearestPlayer < 0 || nearest > 45 * 45) {
+				if (frame >= phantom.expireFrame || nearestPlayer < 0 || nearest > 45 * 45 || g_config.pluginEnabled == 0) {
 					Vanish(game, unit);
 					drop = true;
 				} else {
@@ -1991,6 +2301,65 @@ void ServerTick(Game* game) {
 	g_nextSpawn = frame + 125; // everyone is in town: look again in 5 seconds
 }
 
+// ---- the missiles the plugin has put in the game ----
+// Every missile the plugin makes (lightning bolts, meteors, ice, the Tornado devils) is remembered
+// for as long as it can last, so that switching the plugin off takes them out at once. They are
+// removed the way the game removes a missile before its time (0x52f00a): its room is told, so
+// every client drops its copy, and the unit is freed. Ending one by running its time out instead
+// would play its end on the client: a meteor's explosion and fires.
+struct OurMissile {
+	uint32_t id;
+	uint32_t cls;   // its missiles row: an id the game has given to another unit since is left alone
+	uint32_t until; // the frame after which it is surely gone
+};
+constexpr int kMaxOurMissiles = 256;
+OurMissile    g_ourMissiles[kMaxOurMissiles];
+int           g_ourMissileCount = 0;
+
+void ForgetOurMissiles() { g_ourMissileCount = 0; }
+
+void RememberMissile(Game* game, Unit* missile, uint32_t frames) {
+	const uint32_t frame = GameFrame(game);
+	int            kept  = 0;
+	for (int i = 0; i < g_ourMissileCount; ++i) {
+		if (static_cast<int32_t>(g_ourMissiles[i].until - frame) > 0) {
+			g_ourMissiles[kept++] = g_ourMissiles[i];
+		}
+	}
+	g_ourMissileCount = kept;
+	if (g_ourMissileCount < kMaxOurMissiles) {
+		g_ourMissiles[g_ourMissileCount++] = OurMissile { UnitId(missile), UnitClass(missile), frame + frames };
+	}
+}
+
+// Takes every one of them still in the game out of it. Returns how many.
+int RemoveOurMissiles(Game* game) {
+	if (g_ourMissileCount == 0 || !Found(kRoomForget) || !Found(kRemoveUnit)) {
+		g_ourMissileCount = 0;
+		return 0; // without the game's removal they run out on their own
+	}
+	const uint32_t frame   = GameFrame(game);
+	int            removed = 0;
+	for (int i = 0; i < g_ourMissileCount; ++i) {
+		const OurMissile& ours = g_ourMissiles[i];
+		if (static_cast<int32_t>(ours.until - frame) <= 0) {
+			continue;
+		}
+		Unit* missile = Engine<FindUnitFn>(kFindUnit)(game, 3, ours.id);
+		if (missile == nullptr || UnitType(missile) != 3 || UnitClass(missile) != ours.cls) {
+			continue; // gone already, or the id is another missile's by now
+		}
+		Room* room = Engine<UnitRoomFn>(kUnitRoom)(missile);
+		if (room != nullptr) {
+			Engine<RoomForgetFn>(kRoomForget)(room, 3, ours.id);
+		}
+		Engine<RemoveUnitFn>(kRemoveUnit)(game, missile);
+		++removed;
+	}
+	g_ourMissileCount = 0;
+	return removed;
+}
+
 // spot: where the bolt lands. {0, 0} means "pick a random place around the player" and is
 // filled in with the place picked, so later flickers of the same strike can reuse it.
 void StrikeNear(Game* game, Unit* player, int missileRow, int skill, int minDistance, int maxDistance, int32_t* spot = nullptr) {
@@ -2030,12 +2399,13 @@ void StrikeNear(Game* game, Unit* player, int missileRow, int skill, int minDist
 
 	Unit* missile = Engine<MissileCreateFn>(kMissileCreate)(game, params);
 	if (missile != nullptr) {
+		RememberMissile(game, missile, 10 * 25); // longer than any of them falls or flies
 		void* client = Engine<PlayerClientFn>(kPlayerClient)(player);
 		if (client != nullptr) {
 			Engine<SendMissileFn>(kSendMissile)(client, game, missile, 1);
 		}
 	}
-	if (++g_flashLogs <= 12) {
+	if (LogAllowed(missileRow, 4)) {
 		Log("storm: missile row %d skill %d at %d,%d (player %d,%d) -> %s, server unit id %u mode %u", missileRow, skill, x, y, origin[0], origin[1],
 			missile != nullptr ? "created" : "FAILED", missile != nullptr ? UnitId(missile) : 0, missile != nullptr ? UnitMode(missile) : 0);
 	}
@@ -2057,8 +2427,7 @@ bool HurtPlayer(Unit* player, int percent, const char* what) {
 		left = 256;
 	}
 	Engine<SetStatFn>(kSetStat)(player, 6, static_cast<int32_t>(left), 0);
-	static int logs = 0;
-	if (++logs <= 10) {
+	if (LogAllowed(reinterpret_cast<uintptr_t>(what), 6)) {
 		Log("storm: %s %d%% - life %d -> %d of max %d (1/256 units)", what, percent, life, static_cast<int32_t>(left), maxLife);
 	}
 	return true;
@@ -2068,12 +2437,13 @@ void LightningDamage(Unit* player) {
 	HurtPlayer(player, RandRange(g_config.directHitDamage, g_config.directHitDamageMax), "DIRECT HIT");
 }
 
+// The Skill of a missiles row: -2 when the row is not in the table (or the table cannot be read).
 int RowSkill(uint32_t bank, int row) {
 	D2RL::DataTables::TableView view {};
 	view.structSize = D2RL::DataTables::TableViewSize;
 	if (g_tables == nullptr || g_tables->getTable(g_ctx, static_cast<D2RL::DataTables::Bank>(bank), D2RL::DataTables::TableId::Missiles, &view) != D2RL::DataTables::Result::Success
 		|| view.rows == nullptr || view.rowSize < 0x1b8 || row < 0 || static_cast<uint32_t>(row) >= view.rowCount) {
-		return -1;
+		return -2;
 	}
 	int16_t skill = -1;
 	memcpy(&skill, static_cast<const uint8_t*>(view.rows) + static_cast<size_t>(row) * view.rowSize + 0x1b6, 2);
@@ -2084,7 +2454,8 @@ void WorldFlash(Game* game, const PlayerList& players) {
 	const int testRow = g_testRow.exchange(-1);
 	if (testRow >= 0 && players.count > 0) {
 		const int skill = RowSkill(GameBank(game), testRow);
-		if (skill < -1 || RowSkill(GameBank(game), 0) < -1) {
+		if (skill < -1) {
+			Log("storm: test missile row %d is not in this game's missiles table - nothing fired", testRow);
 			return;
 		}
 		Log("storm: test missile row %d (its skill %d)", testRow, skill);
@@ -2102,6 +2473,7 @@ void WorldFlash(Game* game, const PlayerList& players) {
 	const uint32_t  requests = g_flashRequests.load();
 	if (requests != g_flashSeen) {
 		g_flashSeen = requests;
+		g_flashEverywhere = g_flashAnywhere.exchange(false);
 		hitsLeft    = RandRange(g_config.hitsMin, g_config.hitsMax);
 		nextHit     = frame;
 		directHit   = g_config.directHits != 0 && static_cast<int>(Rand() % 100) < g_config.directHitChance;
@@ -2120,23 +2492,29 @@ void WorldFlash(Game* game, const PlayerList& players) {
 	int           row  = bank <= 3 ? g_lightningRow[bank] : -1;
 	int           boltSkill = bank <= 3 ? g_lightningSkill[bank] : 0;
 	if (g_config.boltRow >= 0) {
-		row       = g_config.boltRow;
-		boltSkill = RowSkill(bank, row);
-		if (boltSkill < 0) {
-			boltSkill = 0;
+		boltSkill = RowSkill(bank, g_config.boltRow);
+		if (boltSkill >= -1) {
+			row       = g_config.boltRow;
+			boltSkill = boltSkill < 0 ? 0 : boltSkill;
+		} else {
+			boltSkill = bank <= 3 ? g_lightningSkill[bank] : 0;
+			static int logs = 0;
+			if (++logs <= 3) {
+				Log("storm: bolt_row %d is not in this game's missiles table - the mod's lightning row is used", g_config.boltRow);
+			}
 		}
 	}
 	if (row < 0) {
 		hitsLeft = 0;
-		if (++g_flashLogs <= 5) {
+		if (++g_flashLogs <= 5) { // this message's own count
 			Log("storm: no lightning missile row in bank %u (is the D2RMM mod's lightning option on?)", bank);
 		}
 		return;
 	}
 	for (int i = 0; i < players.count; ++i) {
-		Room* room = Engine<UnitRoomFn>(kUnitRoom)(players.units[i]);
-		const int level = room != nullptr ? Engine<RoomLevelFn>(kRoomLevel)(room) : 0;
-		if (level <= 0 || IsTown(level)) {
+		// only where it storms for that player (in a TCP/IP game the others can be anywhere)
+		const int level = PlayerLevel(players.units[i]);
+		if (level <= 0 || IsTown(level) || (!g_flashEverywhere && StormArea(level) != Area::Outdoor)) {
 			continue;
 		}
 		for (int bolt = 0; bolt < g_config.boltsPerHit && bolt < 8; ++bolt) {
@@ -2171,7 +2549,7 @@ void WorldShower(Game* game, const PlayerList& players, Shower& shower) {
 		if (shower.hits[i].pending && static_cast<int32_t>(frame - shower.hits[i].dropAt) >= 0) {
 			shower.hits[i].pending = false;
 			for (int p = 0; p < players.count && hitRow >= 0; ++p) {
-				if (UnitId(players.units[p]) == shower.hits[i].playerId) {
+				if (UnitId(players.units[p]) == shower.hits[i].playerId && PlayerLevel(players.units[p]) == shower.hits[i].level) {
 					int32_t spot[2] = { shower.hits[i].x, shower.hits[i].y };
 					StrikeNear(game, players.units[p], hitRow, skill, 0, 1, spot);
 				}
@@ -2183,7 +2561,8 @@ void WorldShower(Game* game, const PlayerList& players, Shower& shower) {
 			continue;
 		}
 		for (int p = 0; p < players.count; ++p) {
-			if (UnitId(players.units[p]) != hit.playerId) {
+			// gone to another level (a town shares its neighbour's places): out of its reach
+			if (UnitId(players.units[p]) != hit.playerId || PlayerLevel(players.units[p]) != hit.level || IsTown(hit.level)) {
 				continue;
 			}
 			int32_t at[2] = { 0, 0 };
@@ -2233,10 +2612,10 @@ void WorldShower(Game* game, const PlayerList& players, Shower& shower) {
 				lead = config.marker > 0 && config.markerLead > 0 ? static_cast<uint32_t>((config.markerLead + 20) / 40) : 0;
 				if (lead == 0) {
 					StrikeNear(game, players.units[i], hitRow, skill, 0, 1, spot);
-					shower.hits[shower.hitCount++] = ShowerHit { UnitId(players.units[i]), frame + kShowerFallFrames, spot[0], spot[1] };
+					shower.hits[shower.hitCount++] = ShowerHit { UnitId(players.units[i]), frame + kShowerFallFrames, spot[0], spot[1], 0, false, level };
 				} else {
 					Engine<UnitPosFn>(kUnitPos)(players.units[i], spot); // where the player stands now: marked now, the shard follows
-					shower.hits[shower.hitCount++] = ShowerHit { UnitId(players.units[i]), frame + lead + kShowerFallFrames, spot[0], spot[1], frame + lead, true };
+					shower.hits[shower.hitCount++] = ShowerHit { UnitId(players.units[i]), frame + lead + kShowerFallFrames, spot[0], spot[1], frame + lead, true, level };
 				}
 				if (i == 0 && config.marker > 0) {
 					int32_t at[2] = { 0, 0 };
@@ -2267,11 +2646,106 @@ void WorldShower(Game* game, const PlayerList& players, Shower& shower) {
 	}
 }
 
+// One tenth of a tile a second is this much of a missile's Vel: the game moves a missile Vel*256
+// * 75% / 4096 places a frame (its missile creation: velocity = Vel << 8, then * 75 / 100; and a
+// range worked out from a distance is (distance << 16) / (velocity << 4)), 25 frames a second.
+constexpr float kDevilTenthsPerVel = 256.0f * 0.75f / 4096.0f * 25.0f * 10.0f; // 11.7
+
+// The Tornado row of a speed (tenths of a tile a second): the one nearest it that the data has.
+int DevilRow(uint8_t bank, int speed, int* vel) {
+	if (bank > 3) {
+		return -1;
+	}
+	const int want = Clamp(static_cast<int>(std::lround(speed / kDevilTenthsPerVel)), 0, kDevilSpeeds - 1);
+	for (int off = 0; off < kDevilSpeeds; ++off) {
+		for (const int v : { want - off, want + off }) {
+			if (v >= 0 && v < kDevilSpeeds && g_devilRow[bank][v] >= 0) {
+				*vel = v;
+				return g_devilRow[bank][v];
+			}
+		}
+	}
+	return -1;
+}
+
+// A dust devil as the game's own Tornado: up at spot, headed for a place along heading (the game
+// keeps a missile's target within 100 places of where it starts), for frames. The missile's speed
+// is its row's. Returns the missile's unit id, 0 if the game made none.
+uint32_t LaunchDevil(Game* game, Unit* player, int row, int skill, const int32_t* spot, double heading, uint32_t frames) {
+	const int32_t x  = spot[0];
+	const int32_t y  = spot[1];
+	const int32_t tx = x + static_cast<int32_t>(std::lround(std::cos(heading) * 90.0));
+	const int32_t ty = y + static_cast<int32_t>(std::lround(std::sin(heading) * 90.0));
+
+	alignas(16) uint8_t params[0xa0] = {};
+	// 0x1: it starts at x, y; 0x20: its target is tx, ty as they are; 0x8000: it lasts +0x5c frames
+	// (sent to the client with the missile, so both ends agree)
+	const uint32_t flags  = 0x1 | 0x20 | 0x8000;
+	const int32_t  level  = 1;
+	const int32_t  range  = static_cast<int32_t>(frames);
+	const uint32_t castId = Engine<CastIdFn>(kCastId)(game);
+	memcpy(params + 0x00, &flags, 4);
+	memcpy(params + 0x08, &player, 8);
+	memcpy(params + 0x20, &row, 4);
+	memcpy(params + 0x24, &x, 4);
+	memcpy(params + 0x28, &y, 4);
+	memcpy(params + 0x2c, &tx, 4);
+	memcpy(params + 0x30, &ty, 4);
+	memcpy(params + 0x3c, &skill, 4);
+	memcpy(params + 0x40, &level, 4);
+	memcpy(params + 0x5c, &range, 4);
+	memcpy(params + 0x68, &castId, 4);
+
+	Unit* missile = Engine<MissileCreateFn>(kMissileCreate)(game, params);
+	if (missile == nullptr) {
+		return 0;
+	}
+	RememberMissile(game, missile, frames + 25);
+	if (void* client = Engine<PlayerClientFn>(kPlayerClient)(player); client != nullptr) {
+		Engine<SendMissileFn>(kSendMissile)(client, game, missile, 1);
+	}
+	return UnitId(missile);
+}
+
+// Where a dust devil is now: the game's Tornado where the game has it (false once it is gone),
+// or the plugin's effect where its drift has carried it.
+bool DevilNow(Game* game, Devil& devil, uint32_t frame, float* xy) {
+	if (devil.missileId == 0) {
+		DevilPlace(devil, frame, xy);
+		return true;
+	}
+	Unit* missile = Engine<FindUnitFn>(kFindUnit)(game, 3, devil.missileId);
+	if (missile == nullptr || UnitType(missile) != 3) {
+		return false;
+	}
+	int32_t at[2] = { 0, 0 };
+	Engine<UnitPosFn>(kUnitPos)(missile, at);
+	devil.lastX = at[0];
+	devil.lastY = at[1];
+	xy[0]       = static_cast<float>(at[0]);
+	xy[1]       = static_cast<float>(at[1]);
+	return true;
+}
+
+// How far a Tornado went in its time, for the log (the speed setting to Vel is worked out, not seen).
+void LogDevilTravel(const Devil& devil, uint32_t frame, const char* how) {
+	static int logs = 0;
+	if (devil.missileId == 0 || ++logs > 10) {
+		return;
+	}
+	const double dx      = devil.lastX - devil.x;
+	const double dy      = devil.lastY - devil.y;
+	const double seconds = static_cast<double>(frame - devil.formsAt) / 25.0;
+	Log("devil: Tornado %u %s after %.1f s: went %.1f tiles, %.0f tenths of a tile a second", devil.missileId, how, seconds, std::sqrt(dx * dx + dy * dy),
+		seconds > 0.0 ? std::sqrt(dx * dx + dy * dy) / seconds * 10.0 : 0.0);
+}
+
 // The sandstorm's dust devils, server side. Asked for a group (by the client's clock, or the
 // console): a few whirlwinds stand up around the local player, each somewhere of its own and never
-// on the player, and wander off. Until it is gone, each drains a player who is inside it, once a
-// second. What shows is the plugin's to play, for the local player (the first), so only that
-// player gets them.
+// on the player, and wander off. Until it is gone, each drains a player who is inside it (not in
+// town), once a second. With the mod's Tornado rows they are the game's own missile, which the
+// game draws, moves and sounds; the drain goes where the game has it. Without them what shows is
+// the plugin's to play, for the local player (the first), so only that player gets them.
 void WorldDevils(Game* game, const PlayerList& players) {
 	const uint32_t     frame  = GameFrame(game);
 	const DevilConfig& config = g_config.devil;
@@ -2279,27 +2753,47 @@ void WorldDevils(Game* game, const PlayerList& players) {
 	for (int i = 0; i < g_devilCount;) {
 		Devil& devil = g_devils[i];
 		if (static_cast<int32_t>(frame - devil.endsAt) >= 0) {
+			LogDevilTravel(devil, frame, "over");
 			g_devils[i] = g_devils[--g_devilCount];
 			continue;
 		}
 		if (static_cast<int32_t>(frame - devil.nextDrain) >= 0) {
 			devil.nextDrain += 25;
+			float place[2] = { 0.0f, 0.0f };
+			if (!DevilNow(game, devil, frame, place)) {
+				LogDevilTravel(devil, frame, "gone early");
+				g_devils[i] = g_devils[--g_devilCount]; // the game has done with it: nothing there to drain
+				continue;
+			}
 			for (int p = 0; p < players.count; ++p) {
 				if (UnitId(players.units[p]) != devil.playerId) {
-					continue;
+					continue; // only its own player
 				}
 				int32_t at[2] = { 0, 0 };
 				Engine<UnitPosFn>(kUnitPos)(players.units[p], at);
-				float place[2] = { 0.0f, 0.0f };
-				DevilPlace(devil, frame, place);
-				const float dx = static_cast<float>(at[0]) - place[0];
-				const float dy = static_cast<float>(at[1]) - place[1];
-				if (dx * dx + dy * dy <= static_cast<float>(config.reach * config.reach) && HurtPlayer(players.units[p], config.damage, "DUST DEVIL")) {
+				const float dx     = static_cast<float>(at[0]) - place[0];
+				const float dy     = static_cast<float>(at[1]) - place[1];
+				const float reach  = static_cast<float>(config.reach) / 10.0f; // tenths of a tile
+				const bool  inside = dx * dx + dy * dy <= reach * reach;
+				// and only in the level it stood up in (Lut Gholein shares the Rocky Waste's places: a
+				// devil near the gate must not reach into town); one that would have is counted
+				if (PlayerLevel(players.units[p]) != devil.level || IsTown(devil.level)) {
+					g_devilGroupSpared += inside ? 1 : 0;
+					continue;
+				}
+				if (inside && HurtPlayer(players.units[p], config.damage, "DUST DEVIL")) {
 					++g_devilDrains;
+					++g_devilGroupDrains;
 				}
 			}
 		}
 		++i;
+	}
+	// the last of a group gone: what it did, in one line (each drain's own line stops after a few)
+	if (g_devilCount == 0 && g_devilGroupLevel != 0) {
+		Log("devil: the group in level %d is gone - %d drains, %d spared (its player close enough but in town or another level)", g_devilGroupLevel, g_devilGroupDrains,
+			g_devilGroupSpared);
+		g_devilGroupLevel = 0;
 	}
 
 	const uint32_t requests = g_devilRequests.load();
@@ -2315,32 +2809,69 @@ void WorldDevils(Game* game, const PlayerList& players) {
 	Room*     room   = Engine<UnitRoomFn>(kUnitRoom)(player);
 	const int level  = room != nullptr ? Engine<RoomLevelFn>(kRoomLevel)(room) : 0;
 	if (level <= 0 || IsTown(level) || (!forced && LevelFall(level) != kFallSand)) {
+		static int lastSaid = -1; // once for each level in a row, not for every request
+		if (level > 0 && level != lastSaid) {
+			lastSaid = level;
+			Log("devil: none formed in level %d - %s", level, IsTown(level) ? "a town" : "no sand here");
+		}
+		return;
+	}
+	// what drains must be seen: the client can put a devil up (and take it down) only where it has
+	// the game's weather object
+	if (!g_devilsShowable.load(std::memory_order_relaxed)) {
+		static int logs = 0;
+		if (++logs <= 3) {
+			Log("devil: none formed in level %d - this client cannot show them here (no weather object found)", level);
+		}
 		return;
 	}
 	int32_t at[2] = { 0, 0 };
 	Engine<UnitPosFn>(kUnitPos)(player, at);
+	const uint8_t  bank   = GameBank(game);
+	int            vel    = 0;
+	const int      row    = config.missile != 0 ? DevilRow(bank, config.speed, &vel) : -1;
+	const int      skill  = bank <= 3 ? g_devilSkill[bank] : 245;
+	const uint32_t frames = static_cast<uint32_t>(config.life) * 25;
 	const uint32_t lifeMs = static_cast<uint32_t>(config.life) * 1000;
 	const int      count  = RandRange(config.countMin, config.countMax);
+	int            made   = 0;
 	for (int n = 0; n < count; ++n) {
 		const double  angle    = (Rand() % 6283) / 1000.0;
 		const int     distance = RandRange(config.minDistance, config.maxDistance);
 		const int32_t spot[2]  = { at[0] + static_cast<int32_t>(std::cos(angle) * distance), at[1] + static_cast<int32_t>(std::sin(angle) * distance) };
 		// each wanders off slowly, in a direction of its own
 		const double heading = (Rand() % 6283) / 1000.0;
-		const float  driftX  = static_cast<float>(std::cos(heading) * config.speed / 10.0);
-		const float  driftY  = static_cast<float>(std::sin(heading) * config.speed / 10.0);
-		ScheduleEffect(kDevilEffects, kDevilEffectCount, at, spot, 0, config.whirlwind, lifeMs, 100, driftX, driftY);
+		float        driftX  = static_cast<float>(std::cos(heading) * config.speed / 10.0);
+		float        driftY  = static_cast<float>(std::sin(heading) * config.speed / 10.0);
+		uint32_t     missile = 0;
+		if (row >= 0) {
+			missile = LaunchDevil(game, player, row, skill, spot, heading, frames);
+			if (missile == 0) {
+				continue; // the game would not have one there (no room at that spot): none stands up
+			}
+			driftX = driftY = 0.0f; // the game moves it
+			++made;
+		} else {
+			ScheduleEffect(kDevilEffects, kDevilEffectCount, at, spot, 0, config.whirlwind, lifeMs, 100, driftX, driftY);
+		}
 		if (g_devilCount < kMaxDevils) {
 			// the first drain a second after it stood up: time to see it
-			g_devils[g_devilCount++] = Devil { UnitId(player), spot[0], spot[1], frame, frame + static_cast<uint32_t>(config.life) * 25, frame + 25, driftX, driftY };
+			g_devils[g_devilCount++] = Devil { UnitId(player), spot[0], spot[1], frame, frame + frames, frame + 25, driftX, driftY, level, missile, spot[0], spot[1] };
 		}
 		++g_devilTotal;
 	}
 	PlayDevilGust(static_cast<float>(config.volume) / 100.0f);
-	static int logs = 0;
-	if (++logs <= 10) {
-		Log("devil: %d standing up around the player (%d,%d) in level %d - whirlwind %d (%s) for %d s, drifting %d tenths of a tile a second", count, at[0], at[1], level, config.whirlwind,
-			kDevilEffects[Clamp(config.whirlwind, 0, kDevilEffectCount - 1)].name, config.life, config.speed);
+	g_devilGroupLevel  = level;
+	g_devilGroupDrains = 0;
+	g_devilGroupSpared = 0;
+	{ // every group (one every 20-50 s): the log is how a test of them is read
+		if (row >= 0) {
+			Log("devil: %d of %d standing up around the player (%d,%d) in level %d - the game's Tornado (row %d, Vel %d = %.0f tenths of a tile a second, asked %d) for %d s", made, count, at[0], at[1],
+				level, row, vel, vel * kDevilTenthsPerVel, config.speed, config.life);
+		} else {
+			Log("devil: %d standing up around the player (%d,%d) in level %d - whirlwind %d (%s) for %d s, drifting %d tenths of a tile a second%s", count, at[0], at[1], level, config.whirlwind,
+				kDevilEffects[Clamp(config.whirlwind, 0, kDevilEffectCount - 1)].name, config.life, config.speed, config.missile != 0 ? " (no Tornado rows in the data: is the D2RMM mod installed?)" : "");
+		}
 	}
 }
 
@@ -2418,6 +2949,9 @@ void FrameHook(Game* game) {
 // (the ice with its marker).
 void FindLightningRow(const D2RL::PluginContext* context, uint32_t bank) {
 	g_lightningRow[bank] = -1;
+	for (int& row : g_devilRow[bank]) {
+		row = -1;
+	}
 	for (Shower& shower : g_showers) {
 		shower.row[bank]    = -1;
 		shower.hitRow[bank] = -1;
@@ -2434,12 +2968,21 @@ void FindLightningRow(const D2RL::PluginContext* context, uint32_t bank) {
 		int32_t param5 = 0;
 		memcpy(&param4, rows + static_cast<size_t>(row) * view.rowSize + 0x68, 4);
 		memcpy(&param5, rows + static_cast<size_t>(row) * view.rowSize + 0x6c, 4);
-		if (param4 != 7777 || param5 < 4242 || param5 > 4246) {
+		if (param4 != 7777 || ((param5 < 4242 || param5 > 4246) && param5 != 4250)) {
 			continue;
 		}
 		int16_t skill = -1;
 		if (view.rowSize >= 0x1b8) {
 			memcpy(&skill, rows + static_cast<size_t>(row) * view.rowSize + 0x1b6, 2);
+		}
+		if (param5 == 4250) {
+			// a dust devil: its speed is the row's Vel (+0xc0, as the game's missile creation reads it)
+			const uint8_t vel = rows[static_cast<size_t>(row) * view.rowSize + 0xc0];
+			if (vel < kDevilSpeeds && g_devilRow[bank][vel] < 0) {
+				g_devilRow[bank][vel] = static_cast<int>(row);
+				g_devilSkill[bank]    = skill > 0 ? skill : 245;
+			}
+			continue;
 		}
 		if (param5 == 4242 && g_lightningRow[bank] < 0) {
 			g_lightningRow[bank]   = static_cast<int>(row);
@@ -2456,8 +2999,9 @@ void FindLightningRow(const D2RL::PluginContext* context, uint32_t bank) {
 	}
 	const Shower& meteor = g_showers[kShowerMeteor];
 	const Shower& ice    = g_showers[kShowerIce];
-	Log("storm: missiles bank %u has %u rows of 0x%x bytes, lightning row %d (skill %d), meteor rows %d and %d (skill %d), ice rows %d and %d (skill %d)", bank, view.rowCount,
-		view.rowSize, g_lightningRow[bank], g_lightningSkill[bank], meteor.row[bank], meteor.hitRow[bank], meteor.skill[bank], ice.row[bank], ice.hitRow[bank], ice.skill[bank]);
+	Log("storm: missiles bank %u has %u rows of 0x%x bytes, lightning row %d (skill %d), meteor rows %d and %d (skill %d), ice rows %d and %d (skill %d), dust devil rows %d-%d (skill %d)", bank, view.rowCount,
+		view.rowSize, g_lightningRow[bank], g_lightningSkill[bank], meteor.row[bank], meteor.hitRow[bank], meteor.skill[bank], ice.row[bank], ice.hitRow[bank], ice.skill[bank],
+		g_devilRow[bank][0], g_devilRow[bank][kDevilSpeeds - 1], g_devilSkill[bank]);
 }
 
 // Reads the text of levels.tsv, written by the D2RMM mod. The text is cut up while it is read.
@@ -2506,6 +3050,12 @@ int ParseLevels(char* text) {
 				}
 			}
 			const int level = atoi(fields[0]);
+			if (level >= kMaxLevels) {
+				static int logs = 0;
+				if (++logs <= 3) {
+					Log("levels: level %d is past the %d this plugin keeps - it gets no storms, phantoms or town shelter", level, kMaxLevels - 1);
+				}
+			}
 			if (level > 0 && level < kMaxLevels) {
 				for (int column = 0; column < 2 && column + 1 < count; ++column) {
 					LevelMonsters& monsters = g_levelMonsters[column][level];
@@ -2579,33 +3129,75 @@ int ParseLevels(char* text) {
 	return loaded;
 }
 
-// Reads <mod>\<mod>.mpq\data\global\excel\d2rloader\horror-night\levels.tsv.
-void LoadLevelMonsters() {
+// Where D2RMM puts the mod's table, under a mod's folder: <mod>\<mod>.mpq\data\...
+constexpr const wchar_t* kLevelsInMpq = L"data\\global\\excel\\d2rloader\\horror-night\\levels.tsv";
+
+// The places the mod's level table can be, best first: the mod folder D2RLoader names (with the
+// active mod's name, then the folder's own name), then the folder found from where this DLL is
+// (...\mods\<mod>\d2rloader\plugins\<dll>), the way older versions looked. Returns how many.
+int LevelTablePlaces(wchar_t (*places)[1400], int most) {
+	int count = 0;
+	const auto add = [&](const wchar_t* folder, const wchar_t* name) {
+		if (count < most && folder != nullptr && folder[0] != L'\0' && name != nullptr && name[0] != L'\0') {
+			swprintf(places[count], 1400, L"%ls\\%ls.mpq\\%ls", folder, name, kLevelsInMpq);
+			for (int i = 0; i < count; ++i) {
+				if (_wcsicmp(places[i], places[count]) == 0) {
+					return; // already in the list
+				}
+			}
+			++count;
+		}
+	};
+	if (g_ctx != nullptr && g_ctx->modDirectory != nullptr) {
+		wchar_t folder[1024] = {};
+		wcsncpy(folder, g_ctx->modDirectory, 1023);
+		for (size_t n = wcslen(folder); n > 0 && (folder[n - 1] == L'\\' || folder[n - 1] == L'/'); --n) {
+			folder[n - 1] = L'\0';
+		}
+		if (g_ctx->activeMod != nullptr && g_ctx->activeMod[0] != '\0') {
+			wchar_t mod[256] = {};
+			MultiByteToWideChar(CP_UTF8, 0, g_ctx->activeMod, -1, mod, 255);
+			add(folder, mod);
+		}
+		const wchar_t* slash = wcsrchr(folder, L'\\');
+		add(folder, slash != nullptr ? slash + 1 : folder);
+	}
 	wchar_t path[1024] = {};
 	const DWORD length = GetModuleFileNameW(g_module, path, 700);
-	if (length == 0 || length >= 700) {
-		return;
-	}
-	// ...\mods\<mod>\d2rloader\plugins\<dll>  ->  ...\mods\<mod>
-	for (int cut = 0; cut < 3; ++cut) {
-		wchar_t* slash = wcsrchr(path, L'\\');
-		if (slash == nullptr) {
-			return;
+	if (length > 0 && length < 700) {
+		bool found = true;
+		for (int cut = 0; found && cut < 3; ++cut) {
+			wchar_t* slash = wcsrchr(path, L'\\');
+			found          = slash != nullptr;
+			if (found) {
+				*slash = L'\0';
+			}
 		}
-		*slash = L'\0';
+		const wchar_t* name = found ? wcsrchr(path, L'\\') : nullptr;
+		if (name != nullptr) {
+			add(path, name + 1);
+		}
 	}
-	const wchar_t* name = wcsrchr(path, L'\\');
-	if (name == nullptr) {
-		return;
-	}
-	wchar_t file[1400] = {};
-	swprintf(file, 1400, L"%ls\\%ls.mpq\\data\\global\\excel\\d2rloader\\horror-night\\levels.tsv", path, name + 1);
+	return count;
+}
 
-	HANDLE handle = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+// Reads the mod's levels.tsv (see LevelTablePlaces).
+void LoadLevelMonsters() {
+	static wchar_t places[3][1400];
+	const int      count  = LevelTablePlaces(places, 3);
+	HANDLE         handle = INVALID_HANDLE_VALUE;
+	int            used   = 0;
+	for (; used < count && handle == INVALID_HANDLE_VALUE; ++used) {
+		handle = CreateFileW(places[used], GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+	}
 	if (handle == INVALID_HANDLE_VALUE) {
-		Log("levels: could not open %ls (run Install in D2RMM with the mod A Darker Atmosphere on)", file);
+		Log("levels: the mod's level table was not found (run Install in D2RMM with the mod A Darker Atmosphere on); looked in:");
+		for (int i = 0; i < count; ++i) {
+			Log("levels:   %ls", places[i]);
+		}
 		return;
 	}
+	Log("levels: reading %ls", places[used - 1]);
 	static char text[262144];
 	DWORD       read = 0;
 	const BOOL  ok   = ReadFile(handle, text, sizeof(text) - 1, &read, nullptr);
@@ -2634,7 +3226,7 @@ void __cdecl OnMonsterDeath(const D2RL::PluginContext*, const D2RL::Lifecycle::M
 	}
 	// remember where it fell, so a haunting can raise it
 	Game* game = g_game;
-	if (game == nullptr || !g_serverReady.load(std::memory_order_relaxed)) {
+	if (game == nullptr || !g_phantomsReady.load(std::memory_order_relaxed)) {
 		return;
 	}
 	const ClassList* classes = ClassesFor(game);
@@ -2656,10 +3248,18 @@ void __cdecl OnMonsterDeath(const D2RL::PluginContext*, const D2RL::Lifecycle::M
 }
 
 // Finds the phantom rows the D2RMM mod added to monstats (marked through aip8).
+void OnTablesLoadedLocked(const D2RL::PluginContext* context);
+
 void __cdecl OnTablesLoaded(const D2RL::PluginContext* context, const D2RL::Lifecycle::DataTablesLoadedEvent*, void*) noexcept {
 	if (g_tables == nullptr) {
 		return;
 	}
+	AcquireSRWLockExclusive(&g_tablesLock);
+	OnTablesLoadedLocked(context);
+	ReleaseSRWLockExclusive(&g_tablesLock);
+}
+
+void OnTablesLoadedLocked(const D2RL::PluginContext* context) {
 	LoadLevelMonsters();
 	for (uint32_t bank = 1; bank <= 3; ++bank) {
 		g_classes[bank].count = 0;
@@ -2730,19 +3330,37 @@ void FindGameCode() {
 	}
 }
 
+// The engine functions the server's storm events (lightning bolts, meteors, ice, dust devils)
+// call (taking the plugin's missiles out when it is switched off also needs RoomForget and
+// RemoveUnit; without them they run out on their own); the phantoms need every one of kFunctions.
+bool ServerEventFunction(int id) {
+	switch (id) {
+	case kIterPlayers: case kUnitRoom: case kUnitPos: case kRoomLevel: case kGetStat: case kSetStat:
+	case kMissileCreate: case kPlayerClient: case kSendMissile: case kCastId: case kFindUnit: // FindUnit: where a Tornado devil is
+		return true;
+	default:
+		return false;
+	}
+}
+
 bool SetUpServer() {
+	const char* phantomMissing = nullptr;
 	for (int i = 0; i < kFunctionCount; ++i) {
 		if (strcmp(kFunctions[i].name, gp::kPatterns[i].name) != 0) {
-			Log("phantoms: off - internal: function %d is %s, pattern %s", i, kFunctions[i].name, gp::kPatterns[i].name);
+			Log("server: off - internal: function %d is %s, pattern %s", i, kFunctions[i].name, gp::kPatterns[i].name);
 			return false;
 		}
-		if (!Found(i)) {
-			Log("phantoms: off - %s was not found in the game's code", kFunctions[i].name);
+		if (!Found(i) && ServerEventFunction(i)) {
+			Log("server: off - %s was not found in the game's code: no lightning bolts, meteors, ice, dust devils or phantoms (the client's storms, flashes and sounds stay)",
+				kFunctions[i].name);
 			return false;
+		}
+		if (!Found(i) && phantomMissing == nullptr) {
+			phantomMissing = kFunctions[i].name;
 		}
 	}
 	if (!Found(gp::Frame)) {
-		Log("phantoms: off - the game frame function was not found in the game's code");
+		Log("server: off - the game frame function was not found in the game's code: no lightning bolts, meteors, ice, dust devils or phantoms");
 		return false;
 	}
 
@@ -2750,7 +3368,7 @@ bool SetUpServer() {
 	if (g_ctx->QueryService(&g_tables) != D2RL::ServiceQueryResult::Success || !D2RL::HasDataTableServiceField(g_tables, D2RL::DataTableServiceRequiredSize)
 		|| g_ctx->QueryService(&lifecycle) != D2RL::ServiceQueryResult::Success
 		|| !D2RL::HasLifecycleServiceField(lifecycle, offsetof(D2RL::LifecycleService, unregisterDataTablesLoadedListener))) {
-		Log("phantoms: off - the data table or lifecycle service is missing");
+		Log("server: off - the data table or lifecycle service is missing: no lightning bolts, meteors, ice, dust devils or phantoms");
 		return false;
 	}
 	const D2RL::Lifecycle::DataTablesLoadedListener listener {
@@ -2761,7 +3379,7 @@ bool SetUpServer() {
 	};
 	D2RL::Lifecycle::ListenerHandle handle = D2RL::Lifecycle::InvalidHandle;
 	if (lifecycle->registerDataTablesLoadedListener(g_ctx, &listener, &handle) != D2RL::Lifecycle::Result::Success) {
-		Log("phantoms: off - could not listen for table loads");
+		Log("server: off - could not listen for table loads: no lightning bolts, meteors, ice, dust devils or phantoms");
 		return false;
 	}
 
@@ -2783,8 +3401,14 @@ bool SetUpServer() {
 	D2RL::InlineHookRegistration hook = D2RL::MakeInlineHook(static_cast<uint32_t>(G(gp::Frame) - g_base), kFrameEntry, sizeof(kFrameEntry), reinterpret_cast<void*>(&FrameHook),
 		reinterpret_cast<void**>(&g_originalFrame));
 	if (api == nullptr || D2RL::ApiInstallInlineHook(api) == nullptr || !D2RL::ApiInstallInlineHook(api)(g_ctx, &hook) || g_originalFrame == nullptr) {
-		Log("phantoms: off - could not hook the game frame (another plugin may already hook it)");
+		Log("server: off - could not hook the game frame (another plugin may already hook it): no lightning bolts, meteors, ice, dust devils or phantoms");
 		return false;
+	}
+	g_serverReady = true;
+	Log("server: on - lightning bolts, meteors, ice and dust devils");
+	if (phantomMissing != nullptr) {
+		Log("phantoms: not available - %s was not found in the game's code (the storms' server events stay on)", phantomMissing);
+		return true;
 	}
 	const uint8_t kNearestEntry[16] = { 0x4c, 0x8b, 0xdc, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xec, 0x50 };
 	const uint8_t kMonsterEntry[16] = { 0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x57, 0x48, 0x8d, 0xac, 0x24, 0x40, 0xff, 0xff, 0xff, 0x48 };
@@ -2796,9 +3420,10 @@ bool SetUpServer() {
 	const bool monsterOk = Found(gp::MonsterTarget) && D2RL::ApiInstallInlineHook(api)(g_ctx, &monster) && g_originalMonster != nullptr;
 	Log("phantoms: mercenary target hook %s, phantom target hook %s", nearestOk ? "on" : "FAILED", monsterOk ? "on" : "FAILED");
 
-	g_serverReady = true;
-	Log("phantoms: on - every %d-%d s, life %d-%d s, up to %d alive, drain %d%%", g_config.minInterval, g_config.maxInterval, g_config.minLife, g_config.maxLife,
-		g_config.maxAlive, g_config.drainPercent);
+	g_phantomsReady = true;
+	Log("phantoms: available, %s by the [phantoms] setting - every %d-%d s, life %d-%d s, up to %d alive, drain %d%% (they also need the D2RMM mod's phantom option)",
+		g_config.phantomsEnabled != 0 ? "switched ON" : "switched off", g_config.minInterval, g_config.maxInterval, g_config.minLife, g_config.maxLife, g_config.maxAlive,
+		g_config.drainPercent);
 	return true;
 }
 
@@ -2806,7 +3431,6 @@ bool SetUpServer() {
 
 std::atomic<int>  g_level { -1 };
 std::atomic<bool> g_forceStrike { false };
-int               g_levelLogs = 0;
 
 // ---- sound ----
 // The sounds are loaded on a background thread and played by one mixer thread through one
@@ -2846,7 +3470,6 @@ bool     g_flashNow    = false;
 bool     g_flashLogged = false;
 int      g_strikeCount = 0;
 
-enum class Area { None, Outdoor, Indoor };
 
 Area StormArea(int level) {
 	const int fall = LevelFall(level);
@@ -2905,6 +3528,9 @@ bool LoadGameClip(void* storage, const char* name, const SoundProcess& process, 
 
 // The game folder: next to the running executable, or else five folders above this DLL
 // (<game>\mods\<mod>\d2rloader\plugins\<dll>).
+// The game's data: next to the game's exe, or else in the first folder above this DLL that holds
+// the game's storage (its .build.config) - the DLL sits in <game>\d2rloader\plugins or in
+// <game>\mods\<mod>\d2rloader\plugins.
 void* OpenStorage() {
 	char  error[700] = {};
 	void* storage    = OpenGameStorage(nullptr, error, sizeof(error));
@@ -2913,13 +3539,16 @@ void* OpenStorage() {
 	}
 	wchar_t     path[1024] = {};
 	const DWORD length     = GetModuleFileNameW(g_module, path, 1000);
-	bool        found      = length > 0 && length < 1000;
-	for (int cut = 0; found && cut < 5; ++cut) {
+	bool        found      = false;
+	for (int cut = 0; length > 0 && length < 1000 && !found && cut < 7; ++cut) {
 		wchar_t* slash = wcsrchr(path, L'\\');
-		found          = slash != nullptr;
-		if (found) {
-			*slash = L'\0';
+		if (slash == nullptr) {
+			break;
 		}
+		*slash = L'\0';
+		wchar_t marker[1100] = {};
+		swprintf(marker, 1100, L"%ls\\.build.config", path);
+		found = GetFileAttributesW(marker) != INVALID_FILE_ATTRIBUTES;
 	}
 	char second[700] = {};
 	storage          = found ? OpenGameStorage(path, second, sizeof(second)) : nullptr;
@@ -3238,6 +3867,227 @@ void MixBlock(Voice* voices, int& voiceCount, const float* bedFrom, const float*
 	}
 }
 
+// ---- the game's own volume ----
+// The plugin plays its sounds itself, so the game's volume sliders do not reach them by
+// themselves. The mixer follows them from the game's own sound channels (soundchannels.json): the
+// game keeps one 0x98-byte entry per channel in an array (a global: the array and its count),
+// +0 the channel's name, +8 its length, +0x90 the channel's own volume from the json and +0x94
+// the volume its slider set, 0-1 (SetMasterVolume and the advanced audio sliders write it through
+// the game's set-channel-volume routine). What the plugin plays is the world's own sound -
+// thunder, wind and rain, whispers - so it takes the sliders on the way to the ambient channel:
+// master x sfx x sfx/eax x sfx/ambient. Read about once a second from the mixer's thread, as the
+// slider moves (the game writes its Settings.json only now and then, so the file cannot follow a
+// slider). Without that global (another game build) the file is the fallback: the mod's own
+// Settings.json (Saved Games\Diablo II Resurrected\mods\<mod>), else the plain one, looked at
+// every few seconds. Neither: full volume.
+std::atomic<float> g_gameVolume { 1.0f };
+
+bool SafeReadBytes(uintptr_t address, void* out, size_t size);
+template <typename T>
+bool SafeRead(uintptr_t address, T* out);
+
+constexpr uint32_t    kChannelStride   = 0x98;
+constexpr uint32_t    kChannelSlider   = 0x94;
+constexpr int         kMaxChannels     = 512;
+const char* const     kVolumeChannels[] = { "master", "sfx", "sfx/eax", "sfx/ambient" };
+
+// The product of the sliders on the way to the ambient channel, from the game's channel array at
+// `table` (its address and count); false when the array is not there or does not look right.
+bool ReadChannelVolume(uintptr_t table, float* out) {
+	uint64_t head[2] = { 0, 0 }; // the first entry, the count
+	if (table == 0 || !SafeRead(table, &head) || head[0] == 0 || head[1] == 0 || head[1] > kMaxChannels) {
+		return false;
+	}
+	static uint8_t entries[kMaxChannels * kChannelStride];
+	const size_t   count = static_cast<size_t>(head[1]);
+	if (!SafeReadBytes(static_cast<uintptr_t>(head[0]), entries, count * kChannelStride)) {
+		return false;
+	}
+	float volume    = 1.0f;
+	bool  hasMaster = false;
+	for (size_t i = 0; i < count; ++i) {
+		const uint8_t* entry = entries + i * kChannelStride;
+		uint64_t       name  = 0, length = 0;
+		memcpy(&name, entry, sizeof(name));
+		memcpy(&length, entry + 8, sizeof(length));
+		if (name == 0 || length == 0 || length > 31) {
+			continue;
+		}
+		char text[32] = {};
+		if (!SafeReadBytes(static_cast<uintptr_t>(name), text, static_cast<size_t>(length))) {
+			continue;
+		}
+		for (const char* wanted : kVolumeChannels) {
+			if (strlen(wanted) != length || memcmp(text, wanted, static_cast<size_t>(length)) != 0) {
+				continue;
+			}
+			float slider = 0.0f;
+			memcpy(&slider, entry + kChannelSlider, sizeof(slider));
+			if (!(slider >= 0.0f && slider <= 1.001f)) {
+				return false; // not a volume: not the layout this was written for
+			}
+			volume *= slider > 1.0f ? 1.0f : slider;
+			hasMaster = hasMaster || strcmp(wanted, "master") == 0;
+		}
+	}
+	if (!hasMaster) {
+		return false;
+	}
+	*out = volume;
+	return true;
+}
+
+// The number after "key": in JSON text, or false.
+bool JsonNumber(const char* json, const char* key, double* value) {
+	char quoted[96];
+	snprintf(quoted, sizeof(quoted), "\"%s\"", key);
+	const char* at = strstr(json, quoted);
+	if (at == nullptr) {
+		return false;
+	}
+	at += strlen(quoted);
+	while (*at == ' ' || *at == '\t' || *at == '\r' || *at == '\n') {
+		++at;
+	}
+	if (*at != ':') {
+		return false;
+	}
+	++at;
+	char* end = nullptr;
+	*value    = strtod(at, &end);
+	return end != at;
+}
+
+// Master x SFX x Ambient (each 0-100) of Settings.json's text, 0-1; -1 when it has no master volume.
+float ParseGameVolume(const char* json) {
+	double master = 0.0, preset = 0.0, sfx = 100.0, ambient = 100.0;
+	if (!JsonNumber(json, "Master Volume", &master)) {
+		return -1.0f;
+	}
+	JsonNumber(json, "Advanced Audio Preset", &preset);
+	char key[64];
+	snprintf(key, sizeof(key), "Audio AdvancedSFX Preset %d", static_cast<int>(preset));
+	JsonNumber(json, key, &sfx);
+	snprintf(key, sizeof(key), "Audio AdvancedAmbient Preset %d", static_cast<int>(preset));
+	JsonNumber(json, key, &ambient);
+	const auto part = [](double v) { return static_cast<float>(v < 0.0 ? 0.0 : v > 100.0 ? 1.0 : v / 100.0); };
+	return part(master) * part(sfx) * part(ambient);
+}
+
+// Where the game keeps its Settings.json: under a mod, its own copy (mods\<mod>) first.
+int GameSettingsPlaces(const wchar_t* savedGames, const char* mod, wchar_t (*places)[MAX_PATH + 128], int max) {
+	int count = 0;
+	if (savedGames == nullptr || savedGames[0] == L'\0' || max <= 0) {
+		return 0;
+	}
+	if (mod != nullptr && mod[0] != '\0' && strpbrk(mod, "\\/:") == nullptr) {
+		wchar_t name[128] = {};
+		MultiByteToWideChar(CP_UTF8, 0, mod, -1, name, 127);
+		swprintf(places[count++], MAX_PATH + 128, L"%ls\\Diablo II Resurrected\\mods\\%ls\\Settings.json", savedGames, name);
+	}
+	if (count < max) {
+		swprintf(places[count++], MAX_PATH + 128, L"%ls\\Diablo II Resurrected\\Settings.json", savedGames);
+	}
+	return count;
+}
+
+void SetGameVolume(float volume, const char* from) {
+	static int logs = 0;
+	if (volume != g_gameVolume.load(std::memory_order_relaxed) || logs == 0) {
+		if (++logs <= 20) {
+			Log("sounds: the game's volume (master x sfx x ambient) is %.0f%% (%s) - the plugin's sounds follow it", volume * 100.0f, from);
+		}
+	}
+	g_gameVolume = volume;
+}
+
+// From the mixer's thread: the game's sliders once a second; without them the file, every 3 s
+// and only when it has changed.
+void CheckGameVolume(bool now) {
+	static wchar_t  path[MAX_PATH + 128] = {};
+	static bool     located              = false;
+	static uint64_t lastLive             = 0;
+	static uint64_t lastLook             = 0;
+	static bool     live                 = false; // the sliders have been read: the file is not needed
+	static FILETIME lastWrite {};
+	static int      logs = 0;
+	const uint64_t  tick = GetTickCount64();
+
+	if (Found(gp::SoundChannels) && (now || tick - lastLive >= 1000)) {
+		lastLive     = tick;
+		float volume = 1.0f;
+		if (ReadChannelVolume(G(gp::SoundChannels), &volume)) {
+			if (!live) {
+				Log("sounds: following the game's volume sliders as they move");
+			}
+			live = true;
+			SetGameVolume(volume, "the game's sliders");
+			return;
+		}
+		if (!live && logs == 0) {
+			++logs;
+			Log("sounds: the game's sound channels could not be read yet - its Settings.json is used meanwhile");
+		}
+	}
+	if (live || (!now && tick - lastLook < 3000)) {
+		return; // the sliders were read before: keep the last value
+	}
+	lastLook = tick;
+	if (!located) {
+		located      = true;
+		PWSTR folder = nullptr;
+		if (SHGetKnownFolderPath(FOLDERID_SavedGames, 0, nullptr, &folder) == S_OK && folder != nullptr) {
+			wchar_t   places[2][MAX_PATH + 128] = {};
+			const int count = GameSettingsPlaces(folder, g_ctx != nullptr ? g_ctx->activeMod : nullptr, places, 2);
+			for (int i = 0; i < count; ++i) {
+				if (GetFileAttributesW(places[i]) != INVALID_FILE_ATTRIBUTES) {
+					wcsncpy(path, places[i], MAX_PATH + 127);
+					break;
+				}
+			}
+		}
+		CoTaskMemFree(folder);
+	}
+	WIN32_FILE_ATTRIBUTE_DATA info {};
+	if (path[0] == L'\0' || !GetFileAttributesExW(path, GetFileExInfoStandard, &info)) {
+		if (logs < 2) {
+			logs = 2;
+			Log("sounds: the game's Settings.json was not found - the plugin's sounds play at full volume");
+		}
+		return;
+	}
+	if (CompareFileTime(&info.ftLastWriteTime, &lastWrite) == 0) {
+		return;
+	}
+	lastWrite = info.ftLastWriteTime;
+	HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+	if (file == INVALID_HANDLE_VALUE) {
+		lastWrite = FILETIME {}; // being written: again next time
+		return;
+	}
+	static char text[65536];
+	DWORD       read = 0;
+	const BOOL  ok   = ReadFile(file, text, sizeof(text) - 1, &read, nullptr);
+	CloseHandle(file);
+	text[ok ? read : 0] = '\0';
+	const float volume  = ParseGameVolume(text);
+	if (volume < 0.0f) {
+		lastWrite = FILETIME {};
+		return; // half written, or not the file it should be: as it was
+	}
+	SetGameVolume(volume, "its Settings.json");
+}
+
+// The game's volume on a mixed block.
+void ApplyGameVolume(int16_t* block, int count, float volume) {
+	if (volume >= 0.999f) {
+		return;
+	}
+	for (int i = 0; i < count; ++i) {
+		block[i] = static_cast<int16_t>(static_cast<float>(block[i]) * volume);
+	}
+}
+
 DWORD WINAPI MixerThread(void*) {
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); // little work, but it must not starve
 	HWAVEOUT       device = nullptr;
@@ -3259,11 +4109,13 @@ DWORD WINAPI MixerThread(void*) {
 		return false;
 	};
 
+	CheckGameVolume(true);
 	while (!g_mixStop.load(std::memory_order_relaxed)) {
 		WaitForSingleObject(g_mixEvent, INFINITE);
 		if (g_mixStop.load(std::memory_order_relaxed)) {
 			break;
 		}
+		CheckGameVolume(false);
 		AcquireSRWLockExclusive(&g_playLock);
 		for (int i = 0; i < g_requestCount && voiceCount < kMaxVoices; ++i) {
 			const Clip* clip = g_requests[i].clip;
@@ -3320,6 +4172,7 @@ DWORD WINAPI MixerThread(void*) {
 				tone[bed].Set(g_beds[bed].lowPass.load(std::memory_order_relaxed));
 			}
 			MixBlock(voices, voiceCount, bedNow, bedTo, buffers[b], tone);
+			ApplyGameVolume(buffers[b], kMixBlock, g_gameVolume.load(std::memory_order_relaxed));
 			memcpy(bedNow, bedTo, sizeof(bedNow));
 			idle = voiceCount > 0 ? 0 : idle + 1;
 			headers[b].dwFlags &= ~static_cast<DWORD>(WHDR_DONE);
@@ -3347,7 +4200,7 @@ DWORD WINAPI MixerThread(void*) {
 
 void StartMixer() {
 	g_mixEvent  = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-	g_mixThread = g_mixEvent != nullptr ? CreateThread(nullptr, 0, MixerThread, nullptr, 0, nullptr) : nullptr;
+	g_mixThread = g_mixEvent != nullptr ? StartHeldThread(MixerThread) : nullptr;
 	if (g_mixThread == nullptr) {
 		Log("sounds: could not start the mixer thread");
 	}
@@ -3360,9 +4213,13 @@ void StopMixer() {
 	if (g_mixThread != nullptr) {
 		g_mixStop = true;
 		SetEvent(g_mixEvent);
-		WaitForSingleObject(g_mixThread, 2000);
+		const bool ended = WaitForSingleObject(g_mixThread, 2000) == WAIT_OBJECT_0;
 		CloseHandle(g_mixThread);
 		g_mixThread = nullptr;
+		if (ended) {
+			CloseHandle(g_mixEvent); // else the thread still uses it (and keeps the DLL loaded until it is done)
+			g_mixEvent = nullptr;
+		}
 	}
 }
 
@@ -3472,6 +4329,15 @@ void SkyWrite(int32_t stage, float blend, uint8_t overrideOn) {
 		g_skyLastOverride = 0xff; // force a rewrite
 	}
 	if (stage == g_skyLastStage && blend == g_skyLastBlend && overrideOn == g_skyLastOverride) {
+		return;
+	}
+	// the renderer can be made anew (a device reset, a change of resolution): written only while
+	// the game still points at the one checked, and that one still reads as a renderer
+	uintptr_t current = 0;
+	int32_t   stageNow = 0;
+	if (!SafeRead(G(gp::RendererPointer), &current) || current != g_skyRenderer || !SafeRead(g_skyRenderer + kStageOffset, &stageNow) || stageNow < 0 || stageNow > 5) {
+		g_skyRenderer = 0;
+		g_skyChecked  = 0; // looked for again on the next call
 		return;
 	}
 	*reinterpret_cast<uint8_t*>(g_skyRenderer + kOverrideOffset) = overrideOn;
@@ -3698,6 +4564,19 @@ StormKind g_storms[kStormKinds] = {
 		nullptr, {}, 0, true },
 };
 uint64_t g_stormLast = 0; // tick count of the previous update
+
+// Every storm in the table, so a new kind cannot be missed: its calm and length, and the wait
+// between its bursts, each with the longest never below the shortest.
+void NormalizeStorms() {
+	for (StormKind& storm : g_storms) {
+		StormConfig& config = *storm.config;
+		config.calmMax      = config.calmMax < config.calmMin ? config.calmMin : config.calmMax;
+		config.lengthMax    = config.lengthMax < config.lengthMin ? config.lengthMin : config.lengthMax;
+		if (storm.burstMin != nullptr && storm.burstMax != nullptr && *storm.burstMax < *storm.burstMin) {
+			*const_cast<int*>(storm.burstMax) = *storm.burstMin;
+		}
+	}
+}
 
 StormState& Sand() { return g_storms[kStormSand].state; }
 
@@ -4061,7 +4940,7 @@ uintptr_t TransformAddress(const WorldView& world, uint32_t handle) {
 	return head[7] + (index & 0xfffff) * 0xd0ULL;
 }
 
-// Where an entity is in the renderer's world (x, height, z; two units to a sub-tile).
+// Where an entity is in the renderer's world (x, height, z; two units to a tile).
 bool EntityPosition(const WorldView& world, uint32_t handle, float* position) {
 	const uintptr_t transform = TransformAddress(world, handle);
 	float           xyz[3]    = {};
@@ -4078,7 +4957,10 @@ bool EntityPosition(const WorldView& world, uint32_t handle, float* position) {
 // The component is found with checked reads and its memory asked about once; the writes themselves
 // are plain ones (a write through the system costs a hundred times a read under Wine, and this
 // runs some thirty times a second for every whirlwind).
-bool MoveEntity(uint32_t handle, const float* xyz) {
+// teleport: last frame's matrix gets the new place too, so nothing the effect does between the
+// two frames is spread along the way from the old place to the new one (a field patch jumping
+// across the field; a whirlwind drifting wants the game's own behaviour).
+bool MoveEntity(uint32_t handle, const float* xyz, bool teleport) {
 	const WorldView world = ReadWorld();
 	if (!HandleAlive(world, handle)) {
 		return false;
@@ -4096,6 +4978,9 @@ bool MoveEntity(uint32_t handle, const float* xyz) {
 		return false;
 	}
 	memcpy(reinterpret_cast<void*>(transform + 0x80), matrix, sizeof(matrix));
+	if (teleport) {
+		memcpy(reinterpret_cast<void*>(transform + 0xb0), xyz, 3 * sizeof(float));
+	}
 	memcpy(reinterpret_cast<void*>(transform + 0x30), xyz, 3 * sizeof(float));
 	memcpy(reinterpret_cast<void*>(transform + 0x70), xyz, 3 * sizeof(float));
 	return true;
@@ -4151,6 +5036,7 @@ struct Patch {
 	std::atomic<int>      state { kPatchFree };
 	std::atomic<bool>     cancel { false }; // queued, but no longer wanted: its job creates nothing
 	std::atomic<uint32_t> handle { kNoHandle };
+	std::atomic<bool>     moving { false }; // up, and a job to move it to its new cell is queued
 	const StormKind*      kind   = nullptr; // the storm whose field it belongs to
 	int                   effect = 0;       // number in that storm's effect list
 	int                   layer  = 0;       // which of the three settings it belongs to
@@ -4175,6 +5061,10 @@ float    g_fieldSpeed[2] {};
 float    g_fieldLean[2] {};
 uint64_t g_fieldSeenClock = 0;
 std::atomic<int> g_patchesUp { 0 };     // for "horror status"
+// what the field did, for a line in the log every ten seconds while it is busy
+int      g_fieldMoved = 0, g_fieldMade = 0, g_fieldRemoved = 0, g_fieldReplaced = 0;
+uint64_t g_fieldReportAt = 0;
+int      g_fieldReports  = 0;
 
 constexpr int kMaxImpacts = 128;
 enum : int { kImpactFree = 0, kImpactFilling = 1, kImpactAsked = 2, kImpactWaiting = 3, kImpactQueued = 4, kImpactUp = 5 };
@@ -4192,8 +5082,11 @@ struct Impact {
 	float            drift[2] {};  // one that is kept up wanders off: the renderer's units a second, along x and z
 	uint64_t         upAt    = 0;  // when it was put up
 	uint64_t         movedAt = 0;  // when it was last moved
+	uint64_t         stopWaitFrom = 0; // waiting since then for the game to finish its own weather effect before taking it down
 };
 constexpr uint64_t kImpactMoveMs = 30;
+// job numbers: 0.. patches to create, then ice impacts, then drifting effects to move, then patches to move
+constexpr int kMovePatchJobs = kMaxPatches + 2 * kMaxImpacts;
 // Where one that is kept up is now: where it was put up, and on from there at its drift.
 inline void ImpactPlace(const Impact& impact, uint64_t now, float* xyz) {
 	const float seconds = now > impact.upAt ? static_cast<float>(now - impact.upAt) / 1000.0f : 0.0f;
@@ -4201,7 +5094,7 @@ inline void ImpactPlace(const Impact& impact, uint64_t now, float* xyz) {
 	xyz[1] = impact.position[1];
 	xyz[2] = impact.position[2] + impact.drift[1] * seconds;
 }
-bool MoveEntity(uint32_t handle, const float* xyz);
+bool MoveEntity(uint32_t handle, const float* xyz, bool teleport = false);
 Impact            g_impacts[kMaxImpacts];
 std::atomic<int>  g_impactsBusy { 0 };
 std::atomic<bool> g_impactCancel { false };
@@ -4226,6 +5119,20 @@ void* __cdecl JobClone(void* self, void* target) {
 // Runs inside the game's entity world: creates the patch.
 void __cdecl JobInvoke(void* self, void*, void*) {
 	const uint64_t slot = static_cast<Job*>(self)->own[0];
+	if (slot >= static_cast<uint64_t>(kMovePatchJobs)) {
+		// a field patch that is up, moved to its new cell (the effect carries on, nothing is made or destroyed)
+		if (slot < static_cast<uint64_t>(kMovePatchJobs) + kMaxPatches) {
+			Patch& patch = g_patches[slot - kMovePatchJobs];
+			if (patch.state.load() == kPatchUp && !patch.cancel.load()) {
+				static int logs = 0;
+				if (!MoveEntity(patch.handle.load(), patch.position, true) && ++logs <= 3) {
+					Log("%s: a patch of effect %d (%s) could not be moved", patch.kind->name, patch.effect, patch.kind->effects[patch.effect].name);
+				}
+			}
+			patch.moving = false;
+		}
+		return;
+	}
 	if (slot >= static_cast<uint64_t>(kMaxPatches) + kMaxImpacts) {
 		// one that is kept up and drifts (a dust devil): moved to where it is by now
 		if (slot < static_cast<uint64_t>(kMaxPatches) + 2 * kMaxImpacts) {
@@ -4247,7 +5154,8 @@ void __cdecl JobInvoke(void* self, void*, void*) {
 			Impact& impact = g_impacts[slot - kMaxPatches];
 			if (impact.state.load() == kImpactQueued) {
 				uint32_t handle = kNoHandle;
-				if (!g_impactCancel.load()) {
+				// switched off after it was queued: nothing is played (the plugin off stops what it shows at once)
+				if (!g_impactCancel.load() && g_config.pluginEnabled != 0) {
 					const float       k          = impact.scale;
 					alignas(16) float matrix[16] = { k, 0, 0, 0, 0, k, 0, 0, 0, 0, k, 0, impact.position[0], impact.position[1], impact.position[2], 1 };
 					void*             renderer   = reinterpret_cast<RendererFn>(G(gp::Renderer))();
@@ -4301,10 +5209,15 @@ void __cdecl JobInvoke(void* self, void*, void*) {
 
 const void* const kJobVtable[3] = { reinterpret_cast<const void*>(&JobDestroy), reinterpret_cast<const void*>(&JobInvoke), reinterpret_cast<const void*>(&JobClone) };
 
+// Jobs handed to the game's entity world point at this DLL's code: once one has been queued the
+// DLL is kept loaded for good when the plugin is unloaded (see D2RLoaderUnloadPlugin).
+std::atomic<bool> g_jobsQueued { false };
+
 void QueuePatch(int slot) {
+	g_jobsQueued = true;
 	Job job {};
 	job.vtable = kJobVtable;
-	job.own[0] = static_cast<uint64_t>(slot);
+	job.own[0] = static_cast<uint64_t>(slot); // kMovePatchJobs + slot: move it instead
 	job.inUse  = 1;
 	reinterpret_cast<QueueJobFn>(G(gp::QueueJob))(reinterpret_cast<void*>(G(gp::EntityWorld)), kNoHandle, &job, 1);
 }
@@ -4312,15 +5225,48 @@ void QueuePatch(int slot) {
 // Removes a patch: the game's own stop destroys the entity whose handle the weather object
 // holds, so the patch's handle is put there for the call and the game's own put back after.
 // (The game's stop checks the handle itself and does nothing for one that is gone.)
-void StopPatch(uint32_t handle) {
+// fade: the way the game ends its own weather when it changes (flag 0): the effect stops blowing
+// and what it has already blown about dies away on its own. Otherwise (flag 1, the game's
+// teardown) it is gone at once.
+void StopPatch(uint32_t handle, bool fade = false) {
 	const uint32_t ownHandle = WeatherField<uint32_t>(0x64);
 	const int32_t  ownType   = WeatherField<int32_t>(0x68);
 	WeatherField<uint32_t>(0x64) = handle;
-	uint8_t flag                 = 1;
+	uint8_t flag                 = fade ? 0 : 1;
 	reinterpret_cast<WeatherFn>(G(gp::WeatherStop))(reinterpret_cast<void*>(g_weatherObject), &flag, 1);
 	WeatherField<uint32_t>(0x64) = ownHandle;
 	WeatherField<int32_t>(0x68)  = ownType;
 }
+
+// Whether a field patch of this effect fades out when it is no longer wanted. Not the lava glow:
+// its glow lasts long enough that the game would cut it off itself after 25 s (a "Force stopping"
+// line in its log for each), and the River of Flame's own tiles already keep the game busy with it.
+bool FadesOut(const StormEffect& effect) {
+	return effect.path != nullptr && strstr(effect.path, "lavaglow") == nullptr;
+}
+
+// Effects whose particles never die on their own: fogs, hazes, glows and smoke the levels lay
+// down once and leave. The game's log shows it: 25 s after one of ours is told to stop, it
+// "Force stopping instance of" each of these. Moving one moves an emitter that makes nothing
+// more, so its patch neither follows the player nor fills in; it is made anew instead, and the
+// old one cut (it would only hang there off screen until the game cut it).
+bool Lingers(const StormEffect& effect) {
+	if (effect.path == nullptr) {
+		return false;
+	}
+	char lower[200] = {};
+	for (size_t i = 0; i + 1 < sizeof(lower) && effect.path[i] != 0; ++i) {
+		lower[i] = static_cast<char>(tolower(static_cast<unsigned char>(effect.path[i])));
+	}
+	static const char* const kLingering[] = { "lavaglow", "mesa_fog", "holehaze", "chimneypit", "fogflat", "floorhaze", "fog_wind", "icecave_fog", "voidfog" };
+	for (const char* word : kLingering) {
+		if (strstr(lower, word) != nullptr) {
+			return true;
+		}
+	}
+	return false;
+}
+int g_fieldFaded = 0; // for the field's log line: of the removed, how many faded out
 
 // The weather object is gone or new: nothing kept about the old one is true any more.
 void ForgetWeather() {
@@ -4429,7 +5375,7 @@ bool UpdateField(uint64_t now, const StormKind* storm, int layers) {
 			g_fieldSpeed[0] = g_fieldSpeed[1] = 0.0f;
 			g_fieldLean[0] = g_fieldLean[1] = 0.0f;
 		}
-		const bool  moving = g_fieldSpeed[0] * g_fieldSpeed[0] + g_fieldSpeed[1] * g_fieldSpeed[1] > 8.0f * 8.0f; // faster than 4 sub-tiles a second
+		const bool  moving = g_fieldSpeed[0] * g_fieldSpeed[0] + g_fieldSpeed[1] * g_fieldSpeed[1] > 8.0f * 8.0f; // faster than 4 tiles a second
 		const float blend  = !travel ? 0.0f : moving ? (seconds < 0.5f ? seconds / 0.5f : 1.0f) : (seconds < 10.0f ? seconds / 10.0f : 1.0f);
 		for (int axis = 0; axis < 2; ++axis) {
 			const float ahead  = g_fieldSpeed[axis] * 2.0f;
@@ -4447,10 +5393,19 @@ bool UpdateField(uint64_t now, const StormKind* storm, int layers) {
 	const float middle[2] = { centre[0] + g_fieldLean[0], centre[2] + g_fieldLean[1] };
 	const int   column    = static_cast<int>(std::floor(middle[0] / spacing));
 	const int   row       = static_cast<int>(std::floor(middle[1] / spacing));
-	// A patch is created when its cell is in the field, and removed when its cell's middle is
-	// more than a whole cell beyond the field's reach: half a cell of slack, so that a player
-	// standing on a cell's edge does not make patches come and go.
-	const float reach = (static_cast<float>(radius) + 1.0f) * spacing;
+	// The field is a diamond, not a square: the screen shows the world turned a quarter on its
+	// side, so a square field's corners point straight up, down, left and right, furthest off
+	// screen. A cell is in the field when it is within the radius both ways and |dx| + |dy| is at
+	// most one more than it (an 11 x 11 field keeps 81 of its 121 cells).
+	// A patch whose cell has left the field is not removed but moved, the effect carrying on, to a
+	// cell that has none: as the player walks, the patches left behind become the ones ahead (what
+	// it had already blown about stays where it was and dies away on its own). Only patches no
+	// field wants any more (the storm dying down, leaving its land, a setting changed, a smaller
+	// field) are removed.
+	auto inShape = [radius](int dx, int dy) {
+		const int ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+		return ax <= radius && ay <= radius && ax + ay <= radius + 1;
+	};
 
 	// every patch against the game's entity table, once a second, from one copy of the table
 	const bool checkAlive = now >= g_patchAliveNext && CopyHandleTable(world);
@@ -4462,21 +5417,24 @@ bool UpdateField(uint64_t now, const StormKind* storm, int layers) {
 	int  up    = 0;
 	int  stops = 0;
 	bool present[kMaxLayers][2 * kMaxFieldRadius + 1][2 * kMaxFieldRadius + 1] = {};
-	for (Patch& patch : g_patches) {
+	int  spares[kMaxLayers][kMaxPatches / kMaxLayers + 16];
+	int  spareCount[kMaxLayers] = {};
+	for (int slot = 0; slot < kMaxPatches; ++slot) {
+		Patch&    patch = g_patches[slot];
 		const int state = patch.state.load(std::memory_order_relaxed);
 		if (state == kPatchFree) {
 			continue;
 		}
 		const int layer = patch.layer;
-		// kept while this storm's setting still wants that effect and (when the player's place is known) it is within reach
-		const float x    = (static_cast<float>(patch.column) + 0.5f) * spacing - middle[0];
-		const float z    = (static_cast<float>(patch.row) + 0.5f) * spacing - middle[1];
-		const bool  keep = patch.kind == storm && wanted[layer] == patch.effect && (!haveCentre || (std::fabs(x) <= reach && std::fabs(z) <= reach));
-		const int   dx   = patch.column - column;
-		const int   dy   = patch.row - row;
-		const bool  inField = keep && haveCentre && dx >= -radius && dx <= radius && dy >= -radius && dy <= radius;
+		// still wanted while this storm's setting still wants that effect; in the field while (when
+		// the player's place is known) its cell is
+		const bool wantedHere = patch.kind == storm && wanted[layer] == patch.effect;
+		const int  dx         = patch.column - column;
+		const int  dy         = patch.row - row;
+		const bool inField    = wantedHere && haveCentre && inShape(dx, dy);
+		const bool inReach    = !haveCentre || inField;
 		if (state == kPatchQueued) {
-			if (!keep) {
+			if (!(wantedHere && inReach)) {
 				patch.cancel = true; // its job has not run yet: it will create nothing
 			}
 			busy = true;
@@ -4490,11 +5448,22 @@ bool UpdateField(uint64_t now, const StormKind* storm, int layers) {
 		} else if (checkAlive && !AliveInCopy(patch.handle.load(std::memory_order_relaxed))) {
 			patch.state = kPatchFree; // it went with its scene
 			continue;
-		} else if (!keep) {
+		} else if (patch.moving.load(std::memory_order_relaxed)) {
+			++up; // on its way to its new cell
+			busy = true;
+		} else if (wantedHere && !inReach && haveCentre && spareCount[layer] < static_cast<int>(sizeof(spares[0]) / sizeof(spares[0][0]))) {
+			++up; // left behind: it goes to a cell ahead that has none (below), or is removed if none needs it
+			spares[layer][spareCount[layer]++] = slot;
+			continue;
+		} else if (!wantedHere || !inReach) {
 			if (settled && stops < kMaxStopsAPass) {
-				StopPatch(patch.handle.load(std::memory_order_relaxed));
+				// the storm dying down, the plugin switched off, a setting changed: it fades out
+				const bool fade = FadesOut(patch.kind->effects[patch.effect]);
+				StopPatch(patch.handle.load(std::memory_order_relaxed), fade);
 				patch.state = kPatchFree;
 				++stops;
+				++g_fieldRemoved;
+				g_fieldFaded += fade ? 1 : 0;
 			} else {
 				busy = true; // the game is busy with its own effect, or enough for one frame: next time
 			}
@@ -4506,6 +5475,97 @@ bool UpdateField(uint64_t now, const StormKind* storm, int layers) {
 			present[layer][dx + radius][dy + radius] = true;
 		}
 	}
+
+	// the nearest cell of a layer that has no patch, false when the layer's field is whole
+	auto nearestMissing = [&](int layer, int& bestX, int& bestY, float& bestDistance) {
+		bool found = false;
+		for (int dx = -radius; dx <= radius; ++dx) {
+			for (int dy = -radius; dy <= radius; ++dy) {
+				if (present[layer][dx + radius][dy + radius] || !inShape(dx, dy)) {
+					continue;
+				}
+				const float x        = (static_cast<float>(column + dx) + 0.5f) * spacing - centre[0];
+				const float z        = (static_cast<float>(row + dy) + 0.5f) * spacing - centre[2];
+				const float distance = x * x + z * z + static_cast<float>(layer); // layers of one cell in their own order
+				if (!found || distance < bestDistance) {
+					found        = true;
+					bestX        = dx;
+					bestY        = dy;
+					bestDistance = distance;
+				}
+			}
+		}
+		return found;
+	};
+	auto place = [&](Patch& patch, int layer, int dx, int dy) {
+		patch.column      = column + dx;
+		patch.row         = row + dy;
+		patch.position[0] = (static_cast<float>(patch.column) + 0.5f + PatchJitter(patch.column, patch.row, layer, 0)) * spacing;
+		patch.position[1] = centre[1];
+		patch.position[2] = (static_cast<float>(patch.row) + 0.5f + PatchJitter(patch.column, patch.row, layer, 1)) * spacing;
+		present[layer][dx + radius][dy + radius] = true;
+	};
+
+	// patches left behind go to the cells ahead that have none, nearest first, all at once: a
+	// move is no work for the game, so it needs no rate. Any still left over are not needed.
+	for (int layer = 0; layer < kMaxLayers; ++layer) {
+		int used = 0;
+		int bestX = 0, bestY = 0;
+		float bestDistance = 0.0f;
+		bool  later = false; // replacements wait for the next pass: the ones left stay up till then
+		while (used < spareCount[layer] && nearestMissing(layer, bestX, bestY, bestDistance)) {
+			const int slot  = spares[layer][used];
+			Patch&    patch = g_patches[slot];
+			const StormEffect& effect = patch.kind->effects[patch.effect];
+			if (config.fieldMove == 0 || Lingers(effect)) {
+				// replaced: a new one starts ahead with the effect's own first fill (a moved one
+				// only adds at its steady rate, and one that lingers adds nothing). The old one
+				// fades out where it was, or is cut if it would never die away by itself.
+				// at the field's own rate, like a new patch: a replacement is a creation and a
+				// removal for the game, so running does not make and cut them faster than that
+				if (!settled || stops >= kMaxStopsAPass || g_patchBudget < 1.0f) {
+					busy  = true;
+					later = true;
+					break; // next pass
+				}
+				g_patchBudget -= 1.0f;
+				const bool fade = FadesOut(effect) && !Lingers(effect);
+				StopPatch(patch.handle.load(std::memory_order_relaxed), fade);
+				++stops;
+				++g_fieldRemoved;
+				place(patch, layer, bestX, bestY);
+				patch.handle = kNoHandle;
+				patch.cancel = false;
+				patch.moving = false;
+				patch.state  = kPatchQueued;
+				QueuePatch(slot);
+				++g_fieldMade;
+				++g_fieldReplaced;
+			} else {
+				place(patch, layer, bestX, bestY);
+				patch.moving = true;
+				QueuePatch(kMovePatchJobs + slot);
+				++g_fieldMoved;
+			}
+			++used;
+			busy = true;
+		}
+		for (; used < spareCount[layer] && !later; ++used) {
+			Patch& patch = g_patches[spares[layer][used]];
+			if (settled && stops < kMaxStopsAPass) {
+				// a smaller field than before: the ones left over fade out where they are (off screen)
+				const bool fade = FadesOut(patch.kind->effects[patch.effect]);
+				StopPatch(patch.handle.load(std::memory_order_relaxed), fade);
+				patch.state = kPatchFree;
+				--up;
+				++stops;
+				++g_fieldRemoved;
+				g_fieldFaded += fade ? 1 : 0;
+			} else {
+				busy = true;
+			}
+		}
+	}
 	g_patchesUp = up;
 
 	// missing patches, as many as the budget allows, the nearest to the player first
@@ -4513,24 +5573,13 @@ bool UpdateField(uint64_t now, const StormKind* storm, int layers) {
 		int   bestLayer = -1, bestX = 0, bestY = 0;
 		float bestDistance = 0.0f;
 		for (int layer = 0; layer < kMaxLayers; ++layer) {
-			if (wanted[layer] == 0) {
-				continue;
-			}
-			for (int dx = -radius; dx <= radius; ++dx) {
-				for (int dy = -radius; dy <= radius; ++dy) {
-					if (present[layer][dx + radius][dy + radius]) {
-						continue;
-					}
-					const float x        = (static_cast<float>(column + dx) + 0.5f) * spacing - centre[0];
-					const float z        = (static_cast<float>(row + dy) + 0.5f) * spacing - centre[2];
-					const float distance = x * x + z * z + static_cast<float>(layer); // layers of one cell in their own order
-					if (bestLayer < 0 || distance < bestDistance) {
-						bestLayer    = layer;
-						bestX        = dx;
-						bestY        = dy;
-						bestDistance = distance;
-					}
-				}
+			int   x = 0, y = 0;
+			float distance = 0.0f;
+			if (wanted[layer] != 0 && nearestMissing(layer, x, y, distance) && (bestLayer < 0 || distance < bestDistance)) {
+				bestLayer    = layer;
+				bestX        = x;
+				bestY        = y;
+				bestDistance = distance;
 			}
 		}
 		if (bestLayer < 0) {
@@ -4555,20 +5604,32 @@ bool UpdateField(uint64_t now, const StormKind* storm, int layers) {
 		patch.kind        = storm;
 		patch.effect      = wanted[bestLayer];
 		patch.layer       = bestLayer;
-		patch.column      = column + bestX;
-		patch.row         = row + bestY;
-		patch.position[0] = (static_cast<float>(patch.column) + 0.5f + PatchJitter(patch.column, patch.row, bestLayer, 0)) * spacing;
-		patch.position[1] = centre[1];
-		patch.position[2] = (static_cast<float>(patch.row) + 0.5f + PatchJitter(patch.column, patch.row, bestLayer, 1)) * spacing;
+		place(patch, bestLayer, bestX, bestY);
 		patch.handle      = kNoHandle;
 		patch.cancel      = false;
+		patch.moving      = false;
 		patch.state       = kPatchQueued;
 		QueuePatch(slot);
 		g_patchBudget -= 1.0f;
-		present[bestLayer][bestX + radius][bestY + radius] = true;
+		++g_fieldMade;
 		if (++g_patchLogs <= 6) {
 			Log("%s: patch of effect %d (%s) at %.0f, %.0f, %.0f", storm->name, patch.effect, storm->effects[patch.effect].name, patch.position[0], patch.position[1], patch.position[2]);
 		}
+	}
+
+	// what the field did, every ten seconds while it does anything: always when patches were
+	// created or removed (a storm coming or going, a level changed), and only for the first 30
+	// lines when they were just moved along (walking)
+	if (now >= g_fieldReportAt) {
+		const int  replaced = g_fieldReplaced;
+		const bool churn    = g_fieldMade + g_fieldRemoved - 2 * replaced > 0;
+		if ((churn || g_fieldMoved + replaced > 0) && (churn || ++g_fieldReports <= 30)) {
+			Log("field: %d patches up; in the last 10 s %d moved ahead, %d made anew ahead, %d created, %d removed (%d of them faded out)", up, g_fieldMoved, replaced,
+				g_fieldMade - replaced, g_fieldRemoved - replaced, static_cast<int>(g_fieldFaded));
+		}
+		g_fieldMoved = g_fieldMade = g_fieldRemoved = g_fieldReplaced = 0;
+		g_fieldFaded = 0;
+		g_fieldReportAt = now + 10000;
 	}
 	return busy;
 }
@@ -4591,8 +5652,8 @@ void CancelField() {
 // has the game play the effect there once, the way it plays its rain splashes.
 void ScheduleEffect(const StormEffect* list, int count, const int32_t* player, const int32_t* spot, uint32_t delayMs, int effect, uint32_t holdMs, int sizePercent, float driftX,
 	float driftY) {
-	if (effect <= 0 || effect >= count) {
-		return;
+	if (effect <= 0 || effect >= count || g_config.pluginEnabled == 0) {
+		return; // switched off: nothing new is shown
 	}
 	for (Impact& impact : g_impacts) {
 		int expected = kImpactFree;
@@ -4618,6 +5679,7 @@ void ScheduleEffect(const StormEffect* list, int count, const int32_t* player, c
 
 // slot: an impact to play; kMaxImpacts and on: that impact (less kMaxImpacts), up already, to move
 void QueueImpact(int slot) {
+	g_jobsQueued = true;
 	Job job {};
 	job.vtable = kJobVtable;
 	job.own[0] = static_cast<uint64_t>(kMaxPatches + slot);
@@ -4660,6 +5722,17 @@ void UpdateImpacts(uint64_t now, int level) {
 			}
 			impact.state = kImpactWaiting;
 		} else if (state == kImpactUp && (now >= impact.at || level <= 0)) {
+			// while the game is creating its own weather effect the object's handle slot is the
+			// game's (as in UpdateField): taken down on a later pass (given up after five seconds)
+			if (g_weatherObject != 0 && WeatherField<uint8_t>(0x60) != 0) {
+				if (impact.stopWaitFrom == 0) {
+					impact.stopWaitFrom = now;
+				}
+				if (now - impact.stopWaitFrom < 5000) {
+					continue;
+				}
+			}
+			impact.stopWaitFrom = 0;
 			if (g_weatherObject != 0) {
 				StopPatch(impact.handle);
 			}
@@ -4814,7 +5887,10 @@ void UpdateWeather(uint64_t now, int level, const StormKind* storm, int layers) 
 	// turned off (also from the in-game settings menu): stop our rain and give the weather back.
 	// A storm's blowing field does not need the rain and snow switched on.
 	const bool wanted = inGame && (g_config.weatherEnabled != 0 || layers >= 0 || g_probeEffect != 0);
-	if (!wanted && !g_weatherHeld) {
+	// dust devils are put up and taken down with the weather object's help: it is looked for where
+	// they can form, even with the rain and snow and the blowing sand switched off
+	const bool forDevils = inGame && g_config.devil.on != 0 && LevelFall(level) == kFallSand;
+	if (!wanted && !g_weatherHeld && !forDevils) {
 		return;
 	}
 	uint8_t flags[2] = { 2, 2 }; // +0x7a0 effects loaded, +0x7a1 override
@@ -4832,6 +5908,9 @@ void UpdateWeather(uint64_t now, int level, const StormKind* storm, int layers) 
 			}
 			return;
 		}
+	}
+	if (!wanted && !g_weatherHeld) {
+		return; // found for the dust devils only: the game's weather stays the game's
 	}
 	if (flags[0] == 0) {
 		return; // its effects are still loading; starting now would wait inside the game
@@ -5046,7 +6125,7 @@ uintptr_t CachedClientPlayer(uint32_t id) {
 // UI update before the HUD is drawn and writes the 1 again.
 void __cdecl FalseHealthJob(const D2RL::PluginContext*, void*) noexcept {
 	g_falseJobQueued = false;
-	if (!g_haunting.load(std::memory_order_relaxed) || g_level.load(std::memory_order_relaxed) <= 0) {
+	if (!g_haunting.load(std::memory_order_relaxed) || g_level.load(std::memory_order_relaxed) <= 0 || g_config.pluginEnabled == 0) {
 		return;
 	}
 	const uintptr_t player = CachedClientPlayer(g_localPlayerId.load());
@@ -5055,11 +6134,13 @@ void __cdecl FalseHealthJob(const D2RL::PluginContext*, void*) noexcept {
 	}
 }
 
-void UpdateFalseHealth(bool inGame) {
-	if (!g_serverReady.load(std::memory_order_relaxed) || g_config.falseHealth == 0) {
+// inGame: in a game at all; on: the plugin is switched on. Switched off in a haunting, the real
+// life is written back (the player is still in the game, so the orb would stay at 1 otherwise).
+void UpdateFalseHealth(bool inGame, bool on = true) {
+	if (!g_serverReady.load(std::memory_order_relaxed) || (g_config.falseHealth == 0 && !g_falseApplied)) {
 		return;
 	}
-	const bool wanted = inGame && g_haunting.load(std::memory_order_relaxed);
+	const bool wanted = inGame && on && g_config.falseHealth != 0 && g_haunting.load(std::memory_order_relaxed);
 	if (!wanted && !g_falseApplied) {
 		return;
 	}
@@ -5222,6 +6303,9 @@ void __cdecl OnOverlayFrame(const D2RL::PluginContext* context, const D2RL::Over
 				StartSkyFlash(now);
 			}
 			if (area == Area::Outdoor && g_config.flashStrength != 0) {
+				if (forced) {
+					g_flashAnywhere = true;
+				}
 				++g_flashRequests;
 			}
 			g_flashStart  = now;
@@ -5240,8 +6324,10 @@ void __cdecl OnOverlayFrame(const D2RL::PluginContext* context, const D2RL::Over
 		const int  layers = StormLayers(level, &storm);
 		UpdateWeather(now, level, storm, layers);
 	}
-	UpdateFalseHealth(level > 0);
+	g_devilsShowable = level > 0 && g_weatherObject != 0 && g_fieldReady;
+	UpdateFalseHealth(g_level.load(std::memory_order_relaxed) > 0, on);
 	UpdateSounds(now, level);
+	FlushConfigWhenDue(now);
 
 	if (g_thunderAt != 0 && now >= g_thunderAt) {
 		g_thunderAt = 0;
@@ -5280,18 +6366,74 @@ void __cdecl OnOverlayFrame(const D2RL::PluginContext* context, const D2RL::Over
 	}
 }
 
+// Plugins known to drive the same lighting (the renderer's time of day, or lighting profiles of
+// their own): with one of them the two fight over the sky every frame. Found once, when the
+// first game starts (every plugin is loaded by then), by the id each plugin DLL reports.
+struct KnownConflict {
+	const char* id;
+	const char* what;
+};
+const KnownConflict kLightingPlugins[] = {
+	{ "day-night-cycle", "it sets the game's time of day too" },
+	{ "rift-atmospheres", "it puts lighting of its own over the game's" },
+};
+
+void CheckOtherPlugins() {
+	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
+	if (snapshot == INVALID_HANDLE_VALUE) {
+		return;
+	}
+	MODULEENTRY32W module {};
+	module.dwSize = sizeof(module);
+	using InfoFn  = const D2RL::PluginInfo* (*)();
+	for (BOOL more = Module32FirstW(snapshot, &module); more; more = Module32NextW(snapshot, &module)) {
+		if (module.hModule == g_module) {
+			continue;
+		}
+		const auto info = reinterpret_cast<InfoFn>(reinterpret_cast<void*>(GetProcAddress(module.hModule, "D2RLoaderGetPluginInfo")));
+		const D2RL::PluginInfo* plugin = info != nullptr ? info() : nullptr;
+		if (plugin == nullptr || plugin->id == nullptr) {
+			continue;
+		}
+		for (const KnownConflict& known : kLightingPlugins) {
+			if (strcmp(plugin->id, known.id) == 0) {
+				Log("WARNING: %s (%ls) is loaded too - %s, and the storms' and lightning's looks will flicker or not show. Use one of the two.", known.id, module.szModule, known.what);
+				char text[300];
+				snprintf(text, sizeof(text), "A Darker Atmosphere: %s is loaded too - %s, so storm and lightning looks may flicker. Use one of the two.", known.id, known.what);
+				g_ctx->WriteConsoleMessage(text);
+			}
+		}
+	}
+	CloseHandle(snapshot);
+}
+
 void __cdecl OnGameplayEvent(const D2RL::PluginContext*, const D2RL::Lifecycle::GameplayEvent* event, void*) noexcept {
 	if (!D2RL::Lifecycle::HasGameplayEventField(event, D2RL::Lifecycle::GameplayEventRequiredSize)) {
 		return;
 	}
+	// who the local player is (the server half puts them first: see ServerTick)
+	if (event->kind == D2RL::Lifecycle::GameplayEventKind::LocalPlayerReady || event->kind == D2RL::Lifecycle::GameplayEventKind::LevelChanged) {
+		if (event->playerId != 0 && event->playerId != D2RL::Lifecycle::InvalidUnitId) {
+			if (g_clientPlayerId.exchange(event->playerId) != event->playerId) {
+				static int logs = 0;
+				if (++logs <= 5) {
+					Log("client: the local player is id %u", event->playerId);
+				}
+			}
+		}
+	}
 	if (event->kind == D2RL::Lifecycle::GameplayEventKind::LevelChanged) {
+		static bool checked = false;
+		if (!checked) {
+			checked = true;
+			CheckOtherPlugins();
+		}
 		g_level = event->currentValue;
 		JoinSettingsMenu();
-		if (++g_levelLogs <= 10) {
-			Log("storm: level changed to %d", event->currentValue);
-		}
+		Log("storm: level changed to %d", event->currentValue); // every one: they are few, and the log is read by them
 	} else if (event->kind == D2RL::Lifecycle::GameplayEventKind::GameLeft) {
-		g_level = -1;
+		g_level          = -1;
+		g_clientPlayerId = 0xffffffffu;
 	}
 }
 
@@ -5302,7 +6444,7 @@ bool SetUpStorm() {
 		Log("storm: off - the lifecycle service is missing");
 		return false;
 	}
-	for (const auto kind : { D2RL::Lifecycle::GameplayEventKind::LevelChanged, D2RL::Lifecycle::GameplayEventKind::GameLeft }) {
+	for (const auto kind : { D2RL::Lifecycle::GameplayEventKind::LocalPlayerReady, D2RL::Lifecycle::GameplayEventKind::LevelChanged, D2RL::Lifecycle::GameplayEventKind::GameLeft }) {
 		const D2RL::Lifecycle::GameplayEventListener listener {
 			.structSize = D2RL::Lifecycle::GameplayEventListenerSize,
 			.flags      = 0,
@@ -5358,7 +6500,7 @@ bool SetUpStorm() {
 
 	// reading and processing the sounds takes most of a second: done off the game's threads
 	StartMixer();
-	g_soundLoader = CreateThread(nullptr, 0, SoundLoaderThread, nullptr, 0, nullptr);
+	g_soundLoader = StartHeldThread(SoundLoaderThread);
 	if (g_soundLoader == nullptr) {
 		Log("sounds: could not start the loader thread");
 	}
@@ -5387,7 +6529,7 @@ const StormWords kStormWords[kStormKinds] = {
 	{ "rainstorm", "leaves and mist", "rainstorm", "stormfx", "stormfield", "the rainy outdoors of Act 1", "(nothing: it needs no mod option)" },
 };
 
-// "horror field 2 20 24 50": patches out from the player, sub-tiles between them, patches created a second, lean ahead in percent
+// "horror field 2 20 24 50": patches out from the player, tiles between them, patches created a second, lean ahead in percent
 void ConsoleStormField(int which, const char* c) {
 	StormConfig&      config = *g_storms[which].config;
 	const StormWords& words  = kStormWords[which];
@@ -5419,7 +6561,7 @@ void ConsoleStormField(int which, const char* c) {
 	SaveConfigValue(words.section, "field_lead", value);
 	const int side = 2 * config.fieldRadius + 1;
 	char      text[512];
-	snprintf(text, sizeof(text), "A Darker Atmosphere: blowing %s is %d by %d patches of each effect, %d sub-tiles apart (about %d sub-tiles across), created %d a second, leaning %d%% ahead when you move. Set with: horror %s <how far out 0-%d> <spacing 5-60> <per second 1-100> <lean 0-100>",
+	snprintf(text, sizeof(text), "A Darker Atmosphere: blowing %s is %d by %d patches of each effect, %d tiles apart (about %d tiles across), created %d a second, leaning %d%% ahead when you move. Set with: horror %s <how far out 0-%d> <spacing 5-60> <per second 1-100> <lean 0-100>",
 		words.stuff, side, side, config.fieldSpacing, side * config.fieldSpacing, config.fieldRate, config.fieldLead, words.field, kMaxFieldRadius);
 	g_ctx->WriteConsoleMessage(text);
 }
@@ -5445,7 +6587,7 @@ void ConsoleStormFx(int which, const char* c) {
 		}
 	}
 	if (given > 0) {
-		for (int i = 0; i < storm.layers; ++i) {
+		for (int i = 0; i < given; ++i) { // the layers not given stay as they are
 			config.layer[i] = layers[i];
 			char key[16], value[16];
 			snprintf(key, sizeof(key), "layer%d", i + 1);
@@ -5475,7 +6617,7 @@ void ConsoleStormFx(int which, const char* c) {
 		used += static_cast<size_t>(snprintf(text + used, sizeof(text) - used, "%s %d (%s)", i > 0 ? "," : "", config.layer[i],
 			storm.effects[Clamp(config.layer[i], 0, storm.effectCount - 1)].name));
 	}
-	snprintf(text + used, sizeof(text) - used, ". Set them with: horror %s <first> [second] ... (up to %d numbers, 0 = none)", words.fx, storm.layers);
+	snprintf(text + used, sizeof(text) - used, ". Set them with: horror %s <first> [second] ... (up to %d numbers, 0 = none; layers not given stay as they are)", words.fx, storm.layers);
 	g_ctx->WriteConsoleMessage(text);
 }
 
@@ -5646,6 +6788,34 @@ void ConsoleImpact(const char* c) {
 	g_ctx->WriteConsoleMessage(text);
 }
 
+// Every subcommand, for the help line and the loader's command list.
+constexpr const char* kConsoleCommands = "status | toggle | spawn | haunt | strike | test <row> | sky <stage> <percent> | rainstorm | stormfx | stormfield | sand | fx | field | devil | "
+										 "monsoon | rainfx | rainfield | ash | ashfx | ashfield | meteor | blizzard | snowfx | snowfield | ice | impact | probe";
+
+const char* StormStatus(int which) {
+	const StormKind& storm = g_storms[which];
+	return !StormAllowed(storm) ? "off" : storm.config->always != 0 ? "always" : "available";
+}
+
+// "horror" or "horror status": what is on, and the commands.
+void ConsoleStatus() {
+	char text[512];
+	snprintf(text, sizeof(text), "A Darker Atmosphere %s: %s; phantoms %s%s (alive %d, spawned %d, hits %d, rows %d/%d/%d); lightning %s (row %d); level %d, %d field patches up.",
+		kVersion, g_config.pluginEnabled != 0 ? "on" : "OFF (horror toggle)", g_phantomsReady.load() && g_config.phantomsEnabled != 0 ? "on" : "off",
+		g_diabloDead.load() ? ", stopped: Diablo is dead" : "", g_aliveCount.load(), g_totalSpawned.load(), g_totalDrains.load(), g_classes[1].count, g_classes[2].count, g_classes[3].count,
+		g_overlay != nullptr && g_config.stormEnabled != 0 ? "on" : "off", g_lightningRow[3], g_level.load(), g_patchesUp.load());
+	g_ctx->WriteConsoleMessage(text);
+	snprintf(text, sizeof(text),
+		"Storms: Act 1 rain %s (%d%%); Act 2 sandstorm %s (%d%%, %d dust devils, %d drains); Act 3 monsoon %s (%d%%); Act 4 ash storm %s (%d%%, %d meteors, %d burns); Act 5 blizzard %s (%d%%, %d ice, %d hits).",
+		StormStatus(kStormRain), g_storms[kStormRain].state.shown.load(), StormStatus(kStormSand), Sand().shown.load(), g_devilTotal.load(), g_devilDrains.load(),
+		StormStatus(kStormMonsoon), g_storms[kStormMonsoon].state.shown.load(), StormStatus(kStormAsh), g_storms[kStormAsh].state.shown.load(), g_showers[kShowerMeteor].total.load(),
+		g_showers[kShowerMeteor].totalHits.load(), StormStatus(kStormBlizzard), g_storms[kStormBlizzard].state.shown.load(), g_showers[kShowerIce].total.load(),
+		g_showers[kShowerIce].totalHits.load());
+	g_ctx->WriteConsoleMessage(text);
+	snprintf(text, sizeof(text), "Commands: horror %s", kConsoleCommands);
+	g_ctx->WriteConsoleMessage(text);
+}
+
 // The whole plugin on or off: from its key, the console ("horror toggle") or the settings menu.
 void TogglePlugin() {
 	g_config.pluginEnabled = g_config.pluginEnabled != 0 ? 0 : 1;
@@ -5702,10 +6872,18 @@ D2RL::ConsoleCommandResult __cdecl OnConsole(D2R::Game::Client*, const D2RL::Con
 	} else if (strncmp(args, "toggle", 6) == 0) {
 		TogglePlugin();
 	} else if (strncmp(args, "test", 4) == 0) {
-		const int row = atoi(args + 4);
-		g_testRow     = row;
-		snprintf(text, sizeof(text), "A Darker Atmosphere: firing missiles row %d near you (not in town).", row);
-		g_ctx->WriteConsoleMessage(text);
+		const char* c = args + 4;
+		while (*c == ' ') {
+			++c;
+		}
+		if (*c < '0' || *c > '9') {
+			g_ctx->WriteConsoleMessage("A Darker Atmosphere: horror test <missiles row> fires that row of the game's missiles table near you (not in town).");
+		} else {
+			const int row = atoi(c);
+			g_testRow     = row;
+			snprintf(text, sizeof(text), "A Darker Atmosphere: firing missiles row %d near you (not in town; a row the table does not have is refused, see horror-night.log).", row);
+			g_ctx->WriteConsoleMessage(text);
+		}
 	} else if (strncmp(args, "haunt", 5) == 0) {
 		g_forceHaunt = true;
 		g_ctx->WriteConsoleMessage("A Darker Atmosphere: a haunting starts on the next game frame (not in town).");
@@ -5806,13 +6984,7 @@ D2RL::ConsoleCommandResult __cdecl OnConsole(D2R::Game::Client*, const D2RL::Con
 	} else if (strncmp(args, "sand", 4) == 0) {
 		ConsoleStormToggle(kStormSand);
 	} else {
-		snprintf(text, sizeof(text), "A Darker Atmosphere: phantoms %s%s (alive %d, spawned %d, hits %d, rows %d/%d/%d, lightning row %d); storm %s, sandstorm %s (%d%%), ash storm %s (%d%%, %d meteors, %d burns), blizzard %s (%d%%, %d ice, %d hits), %d field patches up, level %d. Commands: horror spawn | haunt | strike | sand | fx | field | devil | ash | ashfx | ashfield | meteor | blizzard | snowfx | snowfield | ice | probe | status",
-			g_serverReady.load() ? "on" : "off", g_diabloDead.load() ? ", stopped: Diablo is dead" : "", g_aliveCount.load(), g_totalSpawned.load(), g_totalDrains.load(), g_classes[1].count, g_classes[2].count,
-			g_classes[3].count, g_lightningRow[3], g_overlay != nullptr ? "on" : "off", StormAllowed(g_storms[kStormSand]) ? "available" : "off", Sand().shown.load(), StormAllowed(g_storms[kStormAsh]) ? "available" : "off",
-			g_storms[kStormAsh].state.shown.load(), g_showers[kShowerMeteor].total.load(), g_showers[kShowerMeteor].totalHits.load(),
-			StormAllowed(g_storms[kStormBlizzard]) ? "available" : "off", g_storms[kStormBlizzard].state.shown.load(), g_showers[kShowerIce].total.load(),
-			g_showers[kShowerIce].totalHits.load(), g_patchesUp.load(), g_level.load());
-		g_ctx->WriteConsoleMessage(text);
+		ConsoleStatus();
 	}
 	return D2RL::ConsoleCommandResult::Handled;
 }
@@ -5822,9 +6994,9 @@ constexpr D2RL::PluginInfo kPluginInfo {
 	.abiVersion  = D2RL_PLUGIN_ABI_VERSION,
 	.id          = "horror-night",
 	.name        = "A Darker Atmosphere",
-	.version     = "1.6.0",
+	.version     = kVersion,
 	.author      = "Latedozer",
-	.description = "Phantom monsters that cannot be killed and vanish on a timer, lightning and thunder, sandstorms in the Act 2 desert, ash storms with meteors in Act 4, and blizzards with falling ice in Act 5.",
+	.description = "Lightning and thunder, wind-blown rain in Act 1, sandstorms with dust devils in Act 2, monsoons in Act 3, ash storms with meteors in Act 4, blizzards with falling ice in Act 5, and phantom monsters that cannot be killed and vanish on a timer.",
 	.flags       = D2RL::PluginFlags::Shared | D2RL::PluginFlags::NativeHooks,
 	.reserved    = {},
 };
@@ -5847,13 +7019,17 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
 	QueryPerformanceCounter(&counter);
 	SeedRandom(static_cast<uint64_t>(counter.QuadPart));
 
-	Log("A Darker Atmosphere %s loading (D2R %s, SDK %s)", kPluginInfo.version, context->buildVersion != nullptr ? context->buildVersion : "?", D2RL_SDK_VERSION);
+	Log("A Darker Atmosphere %s loading (D2R %s, SDK %s; mod %s in %ls; launch platform %u, runtime flags 0x%x)", kPluginInfo.version,
+		context->buildVersion != nullptr ? context->buildVersion : "?", D2RL_SDK_VERSION, context->activeMod != nullptr ? context->activeMod : "?",
+		context->modDirectory != nullptr ? context->modDirectory : L"?", context->launchPlatform, context->runtimeFlags);
 	LoadConfig();
 	DefaultLevelInfo();
 	FindGameCode();
 	SetUpServer();
 	SetUpStorm();
-	static_cast<void>(context->RegisterConsoleCommand("horror", OnConsole, "A Darker Atmosphere: status, toggle, spawn, haunt, strike, rainstorm, stormfx, stormfield, sand, fx, field, monsoon, rainfx, rainfield, ash, ashfx, ashfield, meteor, blizzard, snowfx, snowfield, ice, impact, probe"));
+	static char help[600];
+	snprintf(help, sizeof(help), "A Darker Atmosphere: %s", kConsoleCommands);
+	static_cast<void>(context->RegisterConsoleCommand("horror", OnConsole, help));
 	RegisterToggleKey();
 	JoinSettingsMenu();
 	if (!g_menuJoined) {
@@ -5863,7 +7039,8 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
 }
 
 D2RL_PLUGIN_EXPORT void D2RLoaderUnloadPlugin() noexcept {
-	g_serverReady = false;
+	g_serverReady   = false;
+	g_phantomsReady = false;
 	g_eventYield  = 0.0f;
 	if (g_skyHolding) {
 		SkyWrite(5, 0.0f, 0);
@@ -5871,11 +7048,18 @@ D2RL_PLUGIN_EXPORT void D2RLoaderUnloadPlugin() noexcept {
 	}
 	ReleaseClientExtras();
 	if (g_soundLoader != nullptr) {
-		WaitForSingleObject(g_soundLoader, 5000); // it must not outlive the DLL
+		WaitForSingleObject(g_soundLoader, 5000); // past that it keeps the DLL loaded itself until it is done (StartHeldThread)
 		CloseHandle(g_soundLoader);
 		g_soundLoader = nullptr;
 	}
 	StopMixer();
+	FlushConfig(); // settings changed in the last moment
+	if (g_jobsQueued.load()) {
+		// the game may still hold one of the plugin's jobs: their code must stay where it is
+		HMODULE module = nullptr;
+		GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&D2RLoaderUnloadPlugin), &module);
+		Log("unload: the DLL stays loaded (the game may still hold one of its effect jobs)");
+	}
 	StopLogThread(); // last: everything above may still log
 }
 
